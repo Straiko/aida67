@@ -1,6 +1,11 @@
-//! Classic black-and-white Comet-style desktop client for AIDA67 VPN (`eframe`/`egui`).
+//! Single-screen classic monochrome Comet desktop client for AIDA67 VPN (`eframe`/`egui`).
+//!
+//! Primary workflow (connect, pick country with colored circular flags, toggle TUN / Smart RU bypass,
+//! share subscription, inspect live exit IP) lives on ONE screen; occasional sections (`Обход РФ`,
+//! `Журнал и ядро`) open cleanly from the quiet top bar with a `← Назад` button.
 
 mod apps;
+mod flags;
 mod ui_kit;
 
 use std::path::PathBuf;
@@ -10,27 +15,30 @@ use std::time::{Duration, Instant};
 
 use aida67_core::{
     default_config_dir, encode_share_url, fetch_subscription, import_any, load_state,
-    pick_fastest, ping_profiles, save_state, AppState, EnginePreference, ImportOutcome,
-    RoutingMode, SharePayload, DEFAULT_RU_PRESETS,
+    ping_profiles, save_state, AppState, EnginePreference, ImportOutcome, RoutingMode,
+    SharePayload, DEFAULT_RU_PRESETS,
 };
-use aida67_engine::{AidaEngine, EngineConfig, LogLevel};
+use aida67_engine::{
+    detect_conflicting_vpn_interface, find_external_binary, grant_tun_capability_pkexec,
+    has_tun_capability, AidaEngine, EngineConfig, ExternalBackendKind, LogLevel,
+};
 use apps::{scan_installed_apps, DesktopApp};
-use eframe::egui::{self, Color32, Frame, Margin, Rounding, Stroke, TextureHandle, Vec2};
+use eframe::egui::{self, Color32, CursorIcon, Frame, Margin, Rounding, Stroke, TextureHandle, Vec2};
+use flags::draw_country_flag;
 use tokio::runtime::Runtime;
 use ui_kit::{
     body_text, bold_text, comet_power_button, configure_fonts, configure_theme, draw_icon,
-    med_text, mono_text, nav_item, pill_badge, segmented_control, semi_text, styled_button,
-    surface_card, toggle_switch, BtnKind, IconKind, BG_CANVAS, BG_ELEVATED, BG_INPUT, BG_SIDEBAR,
-    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    med_text, mono_text, pill_badge, segmented_control, semi_text, styled_button, surface_card,
+    toggle_switch, BtnKind, IconKind, BG_CANVAS, BG_ELEVATED, BG_HOVER, BG_INPUT, BG_SURFACE,
+    BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/aida67-256.png");
-const SIDEBAR_WIDTH: f32 = 216.0;
+const LEFT_COL_W: f32 = 368.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Start,
-    Servers,
+enum View {
+    Home,
     Bypass,
     Logs,
 }
@@ -38,8 +46,16 @@ enum Tab {
 enum BgEvent {
     StateUpdated { state: AppState, toast: String },
     Error(String),
-    Connected { backend: String, socks: String, http: String },
+    Connected {
+        backend: String,
+        socks: String,
+        http: String,
+        tun_active: bool,
+        notice: Option<String>,
+    },
+    ExitIpVerified(String),
     Disconnected,
+    CapabilityUpdated(bool, String),
 }
 
 struct Aida67App {
@@ -48,11 +64,17 @@ struct Aida67App {
     state: AppState,
     engine: Arc<AidaEngine>,
     events: Arc<Mutex<Vec<BgEvent>>>,
-    tab: Tab,
+    view: View,
     connected: bool,
+    tun_active: bool,
     busy: bool,
     active_backend: String,
     active_endpoints: String,
+    verified_exit_ip: Option<String>,
+    conflicting_vpn: Option<String>,
+    last_conflict_check: Instant,
+    tun_cap_granted: bool,
+    show_import_drawer: bool,
     import_input: String,
     server_search: String,
     app_search: String,
@@ -60,7 +82,7 @@ struct Aida67App {
     custom_app_input: String,
     installed_apps: Vec<DesktopApp>,
     last_share_url: Option<String>,
-    toast: Option<(String, bool, Instant)>, // (message, is_error, created_at)
+    toast: Option<(String, bool, Instant)>,
     icon_tex: Option<TextureHandle>,
     show_only_excluded: bool,
 }
@@ -72,13 +94,25 @@ impl Aida67App {
 
         let icon_tex = load_icon_texture(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(3)
             .enable_all()
             .build()?;
 
         let cfg_dir = default_config_dir();
-        let state = load_state(&cfg_dir).unwrap_or_default();
+        let mut state = load_state(&cfg_dir).unwrap_or_default();
+        // Migrate legacy Happ-conflicting ports automatically on load.
+        if state.local_socks_port == 10808 && state.local_http_port == 10809 {
+            state.local_socks_port = aida67_core::models::DEFAULT_SOCKS_PORT;
+            state.local_http_port = aida67_core::models::DEFAULT_HTTP_PORT;
+            let _ = save_state(&cfg_dir, &state);
+        }
+
         let installed_apps = scan_installed_apps();
+        let tun_cap_granted = find_external_binary(ExternalBackendKind::SingBox)
+            .map(|p| has_tun_capability(&p))
+            .unwrap_or(false);
+        let conflicting_vpn = detect_conflicting_vpn_interface();
+        let show_import_drawer = state.profiles.is_empty();
 
         let mut app = Self {
             rt,
@@ -86,11 +120,17 @@ impl Aida67App {
             state,
             engine: Arc::new(AidaEngine::new()),
             events: Arc::new(Mutex::new(Vec::new())),
-            tab: Tab::Start,
+            view: View::Home,
             connected: false,
+            tun_active: false,
             busy: false,
             active_backend: "stopped".to_string(),
             active_endpoints: String::new(),
+            verified_exit_ip: None,
+            conflicting_vpn,
+            last_conflict_check: Instant::now(),
+            tun_cap_granted,
+            show_import_drawer,
             import_input: String::new(),
             server_search: String::new(),
             app_search: String::new(),
@@ -104,7 +144,7 @@ impl Aida67App {
         };
 
         if let Some(uri) = startup_uri {
-            app.tab = Tab::Servers;
+            app.show_import_drawer = true;
             app.trigger_import(uri);
         }
 
@@ -134,28 +174,76 @@ impl Aida67App {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for ev in pending {
-            self.busy = false;
             match ev {
                 BgEvent::StateUpdated { state, toast } => {
+                    self.busy = false;
                     self.state = state;
+                    if !self.state.profiles.is_empty() {
+                        self.show_import_drawer = false;
+                    }
                     self.set_toast(toast, false);
                 }
                 BgEvent::Error(msg) => {
+                    self.busy = false;
                     self.set_toast(msg, true);
                 }
-                BgEvent::Connected { backend, socks, http } => {
+                BgEvent::Connected {
+                    backend,
+                    socks,
+                    http,
+                    tun_active,
+                    notice,
+                } => {
+                    self.busy = false;
                     self.connected = true;
+                    self.tun_active = tun_active;
                     self.active_backend = backend;
-                    self.active_endpoints = format!("SOCKS5 {socks}  ·  HTTP {http}");
-                    self.set_toast("Подключение установлено", false);
+                    self.active_endpoints = format!("SOCKS5 {socks} · HTTP {http}");
+                    self.verified_exit_ip = None;
+                    if let Some(n) = notice {
+                        self.set_toast(n, false);
+                    } else if tun_active {
+                        self.set_toast("Подключено (весь трафик ПК через TUN)", false);
+                    } else {
+                        self.set_toast("Подключено (системный прокси)", false);
+                    }
+                }
+                BgEvent::ExitIpVerified(ip) => {
+                    if self.connected {
+                        self.verified_exit_ip = Some(ip);
+                    }
                 }
                 BgEvent::Disconnected => {
+                    self.busy = false;
                     self.connected = false;
+                    self.tun_active = false;
                     self.active_backend = "stopped".to_string();
                     self.active_endpoints.clear();
+                    self.verified_exit_ip = None;
                     self.set_toast("Отключено", false);
                 }
+                BgEvent::CapabilityUpdated(ok, msg) => {
+                    self.busy = false;
+                    self.tun_cap_granted = ok;
+                    self.set_toast(msg, !ok);
+                }
             }
+        }
+
+        // Detect unexpected external engine termination immediately so UI never lies.
+        if self.connected && !self.busy && !self.engine.snapshot().running {
+            self.connected = false;
+            self.tun_active = false;
+            self.active_backend = "stopped".to_string();
+            self.active_endpoints.clear();
+            self.verified_exit_ip = None;
+            set_system_proxy(false, self.state.local_socks_port, self.state.local_http_port);
+            self.set_toast("Соединение прервано — подробности в «Журнал»", true);
+        }
+
+        if self.last_conflict_check.elapsed() > Duration::from_secs(4) {
+            self.last_conflict_check = Instant::now();
+            self.conflicting_vpn = detect_conflicting_vpn_interface();
         }
     }
 
@@ -176,7 +264,7 @@ impl Aida67App {
                     profiles,
                 }) => {
                     let msg = format!(
-                        "Добавлена подписка «{}» ({} серв.)",
+                        "Подписка «{}» добавлена ({} лок.)",
                         subscription.title,
                         profiles.len()
                     );
@@ -188,7 +276,7 @@ impl Aida67App {
                     Self::push_event(&events, BgEvent::StateUpdated { state: st, toast: msg });
                 }
                 Ok(ImportOutcome::Profile(profile)) => {
-                    let msg = format!("Добавлен сервер «{}»", profile.name);
+                    let msg = format!("Сервер «{}» добавлен", profile.name);
                     st.add_standalone_profile(profile);
                     if let Err(e) = save_state(&cfg_dir, &st) {
                         Self::push_event(&events, BgEvent::Error(e.to_string()));
@@ -239,37 +327,100 @@ impl Aida67App {
                 &events,
                 BgEvent::StateUpdated {
                     state: st,
-                    toast: format!("Доступно {reachable} из {total} серверов"),
+                    toast: format!("Пинг завершён: {reachable} из {total} доступны"),
                 },
             );
         });
     }
 
-    fn trigger_connect(&mut self) {
-        let Some(profile) = self.state.active_profile().cloned() else {
-            self.set_toast("Добавьте подписку во вкладке «Серверы»", true);
-            self.tab = Tab::Servers;
+    fn trigger_grant_tun_cap(&mut self) {
+        let Some(bin) = find_external_binary(ExternalBackendKind::SingBox) else {
+            self.set_toast("sing-box не найден в ~/.local/share/aida67/bin/", true);
             return;
         };
         self.busy = true;
+        let events = Arc::clone(&self.events);
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || grant_tun_capability_pkexec(&bin))
+                .await
+                .unwrap_or_else(|e| Err(aida67_engine::EngineError::External(e.to_string())));
+            match res {
+                Ok(()) => Self::push_event(
+                    &events,
+                    BgEvent::CapabilityUpdated(true, "Права TUN выданы — VPN теперь перехватывает весь трафик ПК".to_string()),
+                ),
+                Err(e) => Self::push_event(&events, BgEvent::CapabilityUpdated(false, e.to_string())),
+            }
+        });
+    }
+
+    fn trigger_connect(&mut self) {
+        let Some(profile) = self.state.active_profile().cloned() else {
+            self.show_import_drawer = true;
+            self.set_toast("Добавьте подписку справа, чтобы подключиться", true);
+            return;
+        };
+        self.busy = true;
+        self.verified_exit_ip = None;
         let engine = Arc::clone(&self.engine);
         let events = Arc::clone(&self.events);
+        let want_tun = self.state.tun_mode_enabled;
         let sys_proxy = self.state.system_proxy_enabled;
-        let cfg = EngineConfig {
-            profile,
-            routing_mode: self.state.routing_mode,
-            bypass: self.state.bypass_config.clone(),
-            preference: self.state.engine_pref,
-            socks_port: self.state.local_socks_port,
-            http_port: self.state.local_http_port,
-            tun_fd: None,
-            protect_fn: None,
-        };
+        let routing_mode = self.state.routing_mode;
+        let bypass = self.state.bypass_config.clone();
+        let preference = self.state.engine_pref;
+        let socks_port = self.state.local_socks_port;
+        let http_port = self.state.local_http_port;
+
         self.rt.spawn(async move {
+            // Stop previous connection seamlessly when switching locations while connected.
+            engine.stop().await;
+
+            let mut use_tun = false;
+            let mut fallback_notice: Option<String> = None;
+            if want_tun && routing_mode != RoutingMode::Direct {
+                if let Some(bin) = find_external_binary(ExternalBackendKind::SingBox) {
+                    if has_tun_capability(&bin) {
+                        use_tun = true;
+                    } else {
+                        let bin_clone = bin.clone();
+                        let granted = tokio::task::spawn_blocking(move || {
+                            grant_tun_capability_pkexec(&bin_clone)
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .is_some();
+                        if granted {
+                            use_tun = true;
+                        } else {
+                            fallback_notice = Some(
+                                "Подключено в режиме прокси (для системного TUN выдайте права в «Журнал»)".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let cfg = EngineConfig {
+                profile,
+                routing_mode,
+                bypass,
+                preference,
+                socks_port,
+                http_port,
+                tun_enabled: use_tun,
+                tun_fd: None,
+                protect_fn: None,
+            };
+
             match engine.start(cfg).await {
                 Ok((socks, http, backend)) => {
-                    if sys_proxy {
-                        set_gnome_proxy(true, socks.port(), http.port());
+                    // Always configure system proxy when TUN is off (or if user explicitly kept proxy enabled).
+                    if !use_tun && sys_proxy {
+                        set_system_proxy(true, socks.port(), http.port());
+                    } else if use_tun {
+                        set_system_proxy(false, socks.port(), http.port());
                     }
                     Self::push_event(
                         &events,
@@ -277,8 +428,19 @@ impl Aida67App {
                             backend: backend.label().to_string(),
                             socks: socks.to_string(),
                             http: http.to_string(),
+                            tun_active: use_tun,
+                            notice: fallback_notice,
                         },
                     );
+
+                    // Non-blocking verified Exit IP check through the active HTTP proxy.
+                    let events_ip = Arc::clone(&events);
+                    let proxy_url = format!("http://{http}");
+                    tokio::spawn(async move {
+                        if let Some(ip) = probe_exit_ip(&proxy_url).await {
+                            Self::push_event(&events_ip, BgEvent::ExitIpVerified(ip));
+                        }
+                    });
                 }
                 Err(e) => Self::push_event(&events, BgEvent::Error(e.to_string())),
             }
@@ -289,11 +451,10 @@ impl Aida67App {
         self.busy = true;
         let engine = Arc::clone(&self.engine);
         let events = Arc::clone(&self.events);
-        let sys_proxy = self.state.system_proxy_enabled;
+        let sp = self.state.local_socks_port;
+        let hp = self.state.local_http_port;
         self.rt.spawn(async move {
-            if sys_proxy {
-                set_gnome_proxy(false, 10808, 10809);
-            }
+            set_system_proxy(false, sp, hp);
             engine.stop().await;
             Self::push_event(&events, BgEvent::Disconnected);
         });
@@ -330,77 +491,277 @@ impl Aida67App {
             Ok(url) => {
                 copy_to_clipboard(&url);
                 self.last_share_url = Some(url);
-                self.set_toast("Ссылка для обмена скопирована", false);
+                self.set_toast("Ссылка на подписку скопирована — отправьте другу", false);
             }
             Err(e) => self.set_toast(format!("Ошибка ссылки: {e}"), true),
         }
     }
 
-    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+    /// Quiet, full-width top bar: brand + live status on left, occasional sections on right.
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(tex) = &self.icon_tex {
-                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(34.0)).rounding(Rounding::same(8.0)));
+            if self.view != View::Home {
+                if styled_button(ui, "Назад", Some(IconKind::Back), BtnKind::Secondary, Vec2::new(88.0, 32.0), true).clicked() {
+                    self.view = View::Home;
+                }
+                ui.add_space(6.0);
             }
+            if let Some(tex) = &self.icon_tex {
+                ui.add(
+                    egui::Image::new(tex)
+                        .fit_to_exact_size(Vec2::splat(26.0))
+                        .rounding(Rounding::same(6.0)),
+                );
+            }
+            ui.label(bold_text("AIDA67", 16.5, TEXT_PRIMARY));
             ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.label(bold_text("AIDA67", 17.0, TEXT_PRIMARY));
-                ui.label(mono_text("v0.2.1", 10.5, TEXT_MUTED));
+            let status_badge = if self.busy {
+                "ПОДКЛЮЧЕНИЕ…"
+            } else if self.connected && self.tun_active {
+                "В СЕТИ · TUN"
+            } else if self.connected {
+                "В СЕТИ · ПРОКСИ"
+            } else {
+                "ОТКЛЮЧЕНО"
+            };
+            pill_badge(ui, status_badge, self.connected);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let logs_active = self.view == View::Logs;
+                if styled_button(
+                    ui,
+                    "Журнал",
+                    Some(IconKind::Logs),
+                    if logs_active { BtnKind::Primary } else { BtnKind::Subtle },
+                    Vec2::new(0.0, 32.0),
+                    true,
+                )
+                .clicked()
+                {
+                    self.view = if logs_active { View::Home } else { View::Logs };
+                }
+
+                let bypass_active = self.view == View::Bypass;
+                let bypass_label = format!(
+                    "Обход РФ ({})",
+                    self.state.bypass_config.active_domains().len()
+                );
+                if styled_button(
+                    ui,
+                    &bypass_label,
+                    Some(IconKind::Shield),
+                    if bypass_active { BtnKind::Primary } else { BtnKind::Subtle },
+                    Vec2::new(0.0, 32.0),
+                    true,
+                )
+                .clicked()
+                {
+                    self.view = if bypass_active { View::Home } else { View::Bypass };
+                }
             });
         });
+    }
 
-        ui.add_space(28.0);
-        for (tab, label, icon) in [
-            (Tab::Start, "Старт", IconKind::Start),
-            (Tab::Servers, "Серверы", IconKind::Servers),
-            (Tab::Bypass, "Обход РФ", IconKind::Shield),
-            (Tab::Logs, "Журнал", IconKind::Logs),
-        ] {
-            if nav_item(ui, label, icon, self.tab == tab).clicked() {
-                self.tab = tab;
+    /// Primary single-screen workspace: left connection controls + right country list with flags.
+    fn render_home(&mut self, ui: &mut egui::Ui) {
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let left_w = LEFT_COL_W.min(total_w * 0.42);
+        let right_w = (total_w - left_w - 20.0).max(320.0);
+
+        ui.horizontal_top(|ui| {
+            // LEFT COLUMN — Power stage, active country, TUN/Bypass controls, verified IP, Share.
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, total_h),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    self.render_control_column(ui, left_w);
+                },
+            );
+
+            ui.add_space(20.0);
+
+            // RIGHT COLUMN — Subscription bar, search, and scrollable country list with circular flags.
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.render_locations_column(ui, right_w);
+                },
+            );
+        });
+    }
+
+    fn render_control_column(&mut self, ui: &mut egui::Ui, col_w: f32) {
+        let snap = self.engine.snapshot();
+        let inner_w = (col_w - 8.0).max(260.0);
+
+        // 1. Comet orbital power dial.
+        let dial = comet_power_button(ui, self.connected, self.busy);
+        if dial.clicked() && !self.busy {
+            if self.connected {
+                self.trigger_disconnect();
+            } else {
+                self.trigger_connect();
             }
-            ui.add_space(2.0);
         }
 
-        let bottom_reserve = 112.0;
-        let spacer_h = (ui.available_height() - bottom_reserve).max(20.0);
-        ui.add_space(spacer_h);
+        ui.add_space(6.0);
 
-        ui.separator();
-        ui.add_space(10.0);
+        // 2. Active selected country card with real colored circular flag.
+        Frame::none()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, if self.connected { TEXT_PRIMARY } else { BORDER_SUBTLE }))
+            .rounding(Rounding::same(12.0))
+            .inner_margin(Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(inner_w - 28.0);
+                if let Some(p) = self.state.active_profile().cloned() {
+                    ui.horizontal(|ui| {
+                        let code = p.country_code.as_deref().unwrap_or("");
+                        let (flag_r, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                        draw_country_flag(ui.painter(), flag_r.center(), 16.5, code);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(semi_text(truncate_chars(&p.name, 26), 15.0, TEXT_PRIMARY));
+                            let ping = p
+                                .last_ping_ms
+                                .map(|ms| format!("{ms} ms"))
+                                .unwrap_or_else(|| "—".to_string());
+                            let nodes = if p.balancer_nodes.is_empty() {
+                                format!("{} {}", p.protocol.label(), p.security.label())
+                            } else {
+                                format!("{} узл. · {} {}", p.balancer_nodes.len() + 1, p.protocol.label(), p.security.label())
+                            };
+                            ui.label(mono_text(format!("{nodes} · {ping}"), 11.0, TEXT_SECONDARY));
+                        });
+                    });
 
-        ui.horizontal(|ui| {
-            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-            if self.connected {
-                ui.painter().circle_filled(dot_r.center(), 3.8, TEXT_PRIMARY);
-            } else {
-                ui.painter().circle_stroke(dot_r.center(), 3.6, Stroke::new(1.2_f32, TEXT_MUTED));
-            }
-            let status_txt = if self.connected {
-                "Подключено"
-            } else if self.busy {
-                "Подключение…"
-            } else {
-                "Ожидание"
+                    // Live verified IP proof row when connected.
+                    if self.connected {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                            draw_icon(ui.painter(), ir, IconKind::Globe, TEXT_PRIMARY);
+                            match &self.verified_exit_ip {
+                                Some(ip) => {
+                                    ui.label(body_text("IP выхода:", 11.5, TEXT_SECONDARY));
+                                    ui.label(mono_text(ip, 12.0, TEXT_PRIMARY));
+                                }
+                                None => {
+                                    ui.label(mono_text("Проверка IP выхода…", 11.5, TEXT_MUTED));
+                                }
+                            }
+                        });
+                    }
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.label(semi_text("Локация не выбрана", 14.0, TEXT_PRIMARY));
+                        ui.label(body_text("Добавьте подписку справа", 12.0, TEXT_MUTED));
+                    });
+                }
+            });
+
+        // 3. Conflicting VPN heads-up banner (e.g. when happ-xray is running at the same time).
+        if let Some(conflict) = &self.conflicting_vpn {
+            ui.add_space(8.0);
+            Frame::none()
+                .fill(BG_ELEVATED)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .rounding(Rounding::same(9.0))
+                .inner_margin(Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w - 24.0);
+                    ui.label(body_text(
+                        format!("Активен другой VPN ({conflict}) — отключите его, чтобы TUN работал без конфликта"),
+                        11.5,
+                        TEXT_PRIMARY,
+                    ));
+                });
+        }
+
+        ui.add_space(12.0);
+
+        // 4. Routing mode single-row segmented switch.
+        let current_idx = match self.state.routing_mode {
+            RoutingMode::SmartBypass => 0,
+            RoutingMode::Global => 1,
+            RoutingMode::Direct => 2,
+        };
+        if let Some(new_idx) = segmented_control(ui, &["Обход РФ", "Весь трафик", "Напрямую"], current_idx, inner_w) {
+            self.state.routing_mode = match new_idx {
+                0 => RoutingMode::SmartBypass,
+                1 => RoutingMode::Global,
+                _ => RoutingMode::Direct,
             };
-            ui.label(med_text(status_txt, 12.5, if self.connected { TEXT_PRIMARY } else { TEXT_SECONDARY }));
-        });
-
-        let active_name = self
-            .state
-            .active_profile()
-            .map(|p| truncate_chars(&p.name, 22))
-            .unwrap_or_else(|| "Сервер не выбран".to_string());
-        ui.label(body_text(active_name, 12.0, TEXT_MUTED));
+            self.persist_state();
+            if self.connected && !self.busy {
+                self.trigger_connect();
+            }
+        }
 
         ui.add_space(10.0);
+
+        // 5. System TUN toggle card (clean 1-line switch).
+        Frame::none()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(inner_w - 28.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(med_text("Системный TUN (весь ПК)", 12.5, TEXT_PRIMARY));
+                        let hint = if self.tun_cap_granted {
+                            "Готов — весь трафик браузеров и игр"
+                        } else {
+                            "Запросит пароль 1 раз для прав TUN"
+                        };
+                        ui.label(body_text(hint, 11.0, TEXT_MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut tun = self.state.tun_mode_enabled;
+                        if toggle_switch(ui, &mut tun).changed() {
+                            self.state.tun_mode_enabled = tun;
+                            self.persist_state();
+                            if self.connected && !self.busy {
+                                self.trigger_connect();
+                            }
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // 6. Compact telemetry strip (speed + uptime).
+        Frame::none()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(inner_w - 28.0);
+                ui.columns(3, |cols| {
+                    strip_cell(&mut cols[0], "↓ Вход", &format_bps(snap.rx_bps));
+                    strip_cell(&mut cols[1], "↑ Выход", &format_bps(snap.tx_bps));
+                    strip_cell(&mut cols[2], "Аптайм", &format_uptime(snap.uptime_secs));
+                });
+            });
+
+        ui.add_space(12.0);
+
+        // 7. One-click Share VPN button.
         if styled_button(
             ui,
-            "Поделиться",
+            "Поделиться VPN",
             Some(IconKind::Share),
             BtnKind::Secondary,
-            Vec2::new(ui.available_width(), 34.0),
-            true,
+            Vec2::new(inner_w, 38.0),
+            !self.state.profiles.is_empty(),
         )
         .clicked()
         {
@@ -408,246 +769,142 @@ impl Aida67App {
         }
     }
 
-    fn render_start(&mut self, ui: &mut egui::Ui) {
-        let snap = self.engine.snapshot();
-
-        // Quiet editorial top bar.
-        ui.horizontal(|ui| {
-            ui.label(bold_text("AIDA67", 20.0, TEXT_PRIMARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pill_badge(
-                    ui,
-                    if self.connected { "В СЕТИ" } else { "ОЖИДАНИЕ" },
-                    self.connected,
-                );
-                if self.state.bypass_config.smart_ru_enabled {
-                    pill_badge(ui, "РФ НАПРЯМУЮ", false);
-                }
-            });
-        });
-
-        // Open, breathable Comet centerpiece stage.
-        let stage_top = ((ui.available_height() - 470.0) * 0.42).max(18.0);
-        ui.add_space(stage_top);
-
-        ui.vertical_centered(|ui| {
-            let dial = comet_power_button(ui, self.connected, self.busy);
-            if dial.clicked() && !self.busy {
-                if self.connected {
-                    self.trigger_disconnect();
-                } else {
-                    self.trigger_connect();
-                }
-            }
-
-            ui.add_space(14.0);
-
-            if let Some(p) = self.state.active_profile() {
-                ui.label(semi_text(&p.name, 19.0, TEXT_PRIMARY));
-                ui.add_space(4.0);
-                let ping = p
-                    .last_ping_ms
-                    .map(|ms| format!("{ms} ms"))
-                    .unwrap_or_else(|| "—".to_string());
-                let backend_label = if self.connected {
-                    self.active_backend.as_str()
-                } else if p.supports_native_rust() {
-                    "pure-rust"
-                } else {
-                    "sing-box"
-                };
-                let nodes_info = if p.balancer_nodes.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ·  {} узл.", p.balancer_nodes.len() + 1)
-                };
-                ui.label(mono_text(
-                    format!("{} {}{nodes_info}  ·  {ping}  ·  {backend_label}", p.protocol.label(), p.security.label()),
-                    12.0,
-                    TEXT_SECONDARY,
-                ));
-                if !self.active_endpoints.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(mono_text(&self.active_endpoints, 11.0, TEXT_MUTED));
-                }
-            } else {
-                ui.label(semi_text("Подписка не добавлена", 18.0, TEXT_PRIMARY));
-                ui.add_space(6.0);
-                if styled_button(ui, "Добавить подписку", Some(IconKind::Plus), BtnKind::Primary, Vec2::new(200.0, 38.0), true).clicked() {
-                    self.tab = Tab::Servers;
-                }
-            }
-
-            ui.add_space(24.0);
-
-            // Fixed-width single-row segmented control (never wraps).
-            let current_idx = match self.state.routing_mode {
-                RoutingMode::SmartBypass => 0,
-                RoutingMode::Global => 1,
-                RoutingMode::Direct => 2,
-            };
-            if let Some(new_idx) = segmented_control(ui, &["Умный обход", "Весь трафик", "Напрямую"], current_idx) {
-                self.state.routing_mode = match new_idx {
-                    0 => RoutingMode::SmartBypass,
-                    1 => RoutingMode::Global,
-                    _ => RoutingMode::Direct,
-                };
-                self.persist_state();
-            }
-        });
-
-        // Push single monochrome telemetry strip cleanly toward bottom.
-        let gap = (ui.available_height() - 102.0).max(26.0);
-        ui.add_space(gap);
-
-        Frame::none()
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(20.0, 14.0))
-            .show(ui, |ui| {
-                ui.columns(5, |cols| {
-                    strip_cell(&mut cols[0], "Скачивание", &format_bps(snap.rx_bps));
-                    strip_cell(&mut cols[1], "Отдача", &format_bps(snap.tx_bps));
-                    strip_cell(
-                        &mut cols[2],
-                        "Трафик",
-                        &format_bytes(snap.rx_bytes.saturating_add(snap.tx_bytes)),
-                    );
-                    strip_cell(&mut cols[3], "Аптайм", &format_uptime(snap.uptime_secs));
-                    strip_cell(
-                        &mut cols[4],
-                        "Обход РФ",
-                        &format!("{} дом.", self.state.bypass_config.active_domains().len()),
-                    );
-                });
-            });
-    }
-
-    fn render_servers(&mut self, ui: &mut egui::Ui) {
+    fn render_locations_column(&mut self, ui: &mut egui::Ui, col_w: f32) {
+        // Subscription header bar (compact single row).
+        let primary_sub = self.state.subscriptions.first().cloned();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(bold_text("Серверы и подписки", 20.0, TEXT_PRIMARY));
-                ui.label(body_text("Happ, Sing-box, Xray, Clash, VLESS / REALITY, Trojan, Shadowsocks", 12.5, TEXT_SECONDARY));
+                if let Some(sub) = &primary_sub {
+                    ui.label(semi_text(&sub.title, 16.0, TEXT_PRIMARY));
+                    let meta = match (sub.used_bytes(), sub.total_bytes) {
+                        (Some(used), Some(total)) if total > 0 => {
+                            format!("{} локаций · {} / {}", self.state.profiles.len(), format_bytes(used), format_bytes(total))
+                        }
+                        _ => format!("{} локаций", self.state.profiles.len()),
+                    };
+                    ui.label(mono_text(meta, 11.0, TEXT_MUTED));
+                } else {
+                    ui.label(semi_text("Локации VPN", 16.0, TEXT_PRIMARY));
+                    ui.label(body_text("Добавьте подписку Happ, Sing-box или ключ", 11.5, TEXT_MUTED));
+                }
             });
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if styled_button(ui, "Авто-быстрый", Some(IconKind::Zap), BtnKind::Secondary, Vec2::new(0.0, 34.0), !self.state.profiles.is_empty()).clicked() {
-                    if let Some(id) = pick_fastest(&self.state.profiles) {
-                        self.state.active_profile_id = Some(id);
-                        self.persist_state();
-                        self.set_toast("Выбран сервер с лучшим пингом", false);
-                    } else {
-                        self.set_toast("Сначала нажмите «Пинг всех»", true);
-                    }
-                }
-                if styled_button(ui, "Пинг всех", Some(IconKind::Refresh), BtnKind::Secondary, Vec2::new(0.0, 34.0), !self.busy && !self.state.profiles.is_empty()).clicked() {
-                    self.trigger_ping_all();
-                }
-            });
-        });
-
-        ui.add_space(16.0);
-
-        surface_card().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 248.0).max(200.0);
-                Frame::none()
-                    .fill(BG_INPUT)
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .rounding(Rounding::same(9.0))
-                    .inner_margin(Margin::symmetric(12.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.import_input)
-                                .frame(false)
-                                .hint_text("https://…, happ://add/…, aida67://… или vless://…")
-                                .desired_width(input_w - 24.0),
-                        );
-                    });
-
-                if styled_button(ui, "Вставить", Some(IconKind::Paste), BtnKind::Secondary, Vec2::new(104.0, 36.0), true).clicked() {
-                    if let Some(clip) = read_clipboard() {
-                        self.import_input = clip;
-                    }
-                }
                 if styled_button(
                     ui,
-                    if self.busy { "Загрузка…" } else { "Добавить" },
-                    Some(IconKind::Plus),
-                    BtnKind::Primary,
-                    Vec2::new(122.0, 36.0),
-                    !self.busy,
+                    "Пинг",
+                    Some(IconKind::Zap),
+                    BtnKind::Secondary,
+                    Vec2::new(0.0, 32.0),
+                    !self.busy && !self.state.profiles.is_empty(),
                 )
                 .clicked()
                 {
-                    let raw = self.import_input.clone();
-                    self.import_input.clear();
-                    self.trigger_import(raw);
+                    self.trigger_ping_all();
+                }
+
+                if let Some(sub) = &primary_sub {
+                    if styled_button(
+                        ui,
+                        "Обновить",
+                        Some(IconKind::Refresh),
+                        BtnKind::Secondary,
+                        Vec2::new(0.0, 32.0),
+                        !self.busy,
+                    )
+                    .clicked()
+                    {
+                        self.trigger_refresh_subscription(sub.id.clone(), sub.url.clone());
+                    }
+                }
+
+                if styled_button(
+                    ui,
+                    if self.show_import_drawer { "Скрыть" } else { "Добавить" },
+                    Some(IconKind::Plus),
+                    if self.show_import_drawer { BtnKind::Primary } else { BtnKind::Secondary },
+                    Vec2::new(0.0, 32.0),
+                    true,
+                )
+                .clicked()
+                {
+                    self.show_import_drawer = !self.show_import_drawer;
                 }
             });
         });
 
-        ui.add_space(14.0);
+        // Collapsible inline import box (stays out of the way when user already has subscriptions).
+        if self.show_import_drawer {
+            ui.add_space(10.0);
+            Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let input_w = (col_w - 246.0).max(150.0);
+                        Frame::none()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.import_input)
+                                        .frame(false)
+                                        .hint_text("https://…, happ://add/…, aida67://… или vless://…")
+                                        .desired_width(input_w - 20.0),
+                                );
+                            });
+                        if styled_button(ui, "Вставить", Some(IconKind::Paste), BtnKind::Secondary, Vec2::new(96.0, 34.0), true).clicked() {
+                            if let Some(clip) = read_clipboard() {
+                                self.import_input = clip;
+                            }
+                        }
+                        if styled_button(
+                            ui,
+                            if self.busy { "…" } else { "Импорт" },
+                            None,
+                            BtnKind::Primary,
+                            Vec2::new(92.0, 34.0),
+                            !self.busy,
+                        )
+                        .clicked()
+                        {
+                            let raw = self.import_input.clone();
+                            self.import_input.clear();
+                            self.trigger_import(raw);
+                        }
+                    });
+                });
+        }
 
-        if self.state.subscriptions.is_empty() && self.state.profiles.is_empty() {
+        if self.state.profiles.is_empty() {
+            ui.add_space(18.0);
             surface_card().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(36.0);
-                    ui.label(semi_text("Подписок пока нет", 17.0, TEXT_PRIMARY));
+                    ui.add_space(40.0);
+                    ui.label(semi_text("Подписок пока нет", 16.5, TEXT_PRIMARY));
                     ui.add_space(6.0);
-                    ui.label(body_text("Вставьте ссылку из буфера обмена — формат определится автоматически.", 13.0, TEXT_SECONDARY));
-                    ui.add_space(18.0);
-                    if styled_button(ui, "Вставить из буфера", Some(IconKind::Paste), BtnKind::Primary, Vec2::new(220.0, 40.0), !self.busy).clicked() {
+                    ui.label(body_text("Скопируйте ссылку подписки (Happ / Sing-box / VLESS) и нажмите кнопку ниже.", 12.5, TEXT_SECONDARY));
+                    ui.add_space(16.0);
+                    if styled_button(ui, "Вставить из буфера", Some(IconKind::Paste), BtnKind::Primary, Vec2::new(210.0, 38.0), !self.busy).clicked() {
                         if let Some(clip) = read_clipboard() {
                             self.trigger_import(clip);
                         } else {
                             self.set_toast("Буфер обмена пуст", true);
                         }
                     }
-                    ui.add_space(36.0);
+                    ui.add_space(40.0);
                 });
             });
             return;
         }
 
-        if !self.state.subscriptions.is_empty() {
-            let subs = self.state.subscriptions.clone();
-            for sub in subs {
-                surface_card().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(semi_text(&sub.title, 14.5, TEXT_PRIMARY));
-                            let quota = match (sub.used_bytes(), sub.total_bytes) {
-                                (Some(used), Some(total)) if total > 0 => {
-                                    format!("{} лок.  ·  {} / {}", sub.profile_ids.len(), format_bytes(used), format_bytes(total))
-                                }
-                                _ => format!("{} локаций", sub.profile_ids.len()),
-                            };
-                            ui.label(mono_text(quota, 11.0, TEXT_MUTED));
-                            if let Some(announce) = &sub.announce {
-                                ui.add_space(2.0);
-                                ui.label(body_text(truncate_chars(announce, 72), 11.5, TEXT_SECONDARY));
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if styled_button(ui, "Удалить", Some(IconKind::Trash), BtnKind::Danger, Vec2::new(0.0, 32.0), true).clicked() {
-                                self.state.remove_subscription(&sub.id);
-                                self.persist_state();
-                            }
-                            if styled_button(ui, "Поделиться", Some(IconKind::Share), BtnKind::Secondary, Vec2::new(0.0, 32.0), true).clicked() {
-                                self.share_target(Some(&sub.id));
-                            }
-                            if styled_button(ui, "Обновить", Some(IconKind::Refresh), BtnKind::Secondary, Vec2::new(0.0, 32.0), !self.busy).clicked() {
-                                self.trigger_refresh_subscription(sub.id.clone(), sub.url.clone());
-                            }
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-            }
-        }
+        ui.add_space(10.0);
 
-        // Happ-style location search bar.
+        // Clean search bar.
         Frame::none()
             .fill(BG_INPUT)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -657,98 +914,138 @@ impl Aida67App {
                 ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
                     draw_icon(ui.painter(), ir, IconKind::Search, TEXT_MUTED);
+                    let clear_space = if self.server_search.is_empty() { 0.0 } else { 24.0 };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.server_search)
                             .frame(false)
-                            .hint_text("Поиск локации…")
-                            .desired_width(ui.available_width()),
+                            .hint_text("Поиск страны или локации…")
+                            .desired_width((ui.available_width() - clear_space).max(120.0)),
                     );
+                    if !self.server_search.is_empty()
+                        && styled_button(ui, "×", None, BtnKind::Subtle, Vec2::new(20.0, 20.0), true).clicked()
+                    {
+                        self.server_search.clear();
+                    }
                 });
             });
+
         ui.add_space(10.0);
 
+        // Scrollable country & location list with crisp colored circular flags.
         let q = self.server_search.trim().to_lowercase();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let profiles = self.state.profiles.clone();
-            for p in profiles {
-                if !q.is_empty()
-                    && !p.name.to_lowercase().contains(&q)
-                    && !p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                    && !p.host.to_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                let selected = self.state.active_profile_id.as_deref() == Some(p.id.as_str());
-                let resp = Frame::none()
-                    .fill(if selected { BG_ELEVATED } else { BG_SURFACE })
-                    .stroke(Stroke::new(1.0_f32, if selected { TEXT_PRIMARY } else { BORDER_SUBTLE }))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::symmetric(14.0, 11.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // Monochrome circular country / route code badge (34×34).
-                            let code = p.country_code.as_deref().unwrap_or(p.protocol.label());
-                            let short_code: String = code.chars().take(4).collect();
-                            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-                            let painter = ui.painter();
-                            if selected {
-                                painter.circle_filled(badge_rect.center(), 17.0, TEXT_PRIMARY);
-                            } else {
-                                painter.circle_filled(badge_rect.center(), 17.0, BG_ELEVATED);
-                                painter.circle_stroke(badge_rect.center(), 17.0, Stroke::new(1.0_f32, BORDER_STRONG));
-                            }
-                            painter.text(
-                                badge_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                short_code,
-                                egui::FontId::new(
-                                    if code.len() > 2 { 8.5 } else { 11.0 },
-                                    egui::FontFamily::Name(ui_kit::FAMILY_BOLD.into()),
-                                ),
-                                if selected { BG_CANVAS } else { TEXT_PRIMARY },
-                            );
+        let profiles = self.state.profiles.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("locations_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for p in profiles {
+                    if !q.is_empty()
+                        && !p.name.to_lowercase().contains(&q)
+                        && !p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                        && !p.subtitle.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
 
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.label(med_text(&p.name, 14.5, TEXT_PRIMARY));
-                                let sub_line = if let Some(s) = &p.subtitle {
-                                    s.clone()
-                                } else if !p.balancer_nodes.is_empty() {
-                                    format!(
-                                        "{} узлов  ·  {} {}",
-                                        p.balancer_nodes.len() + 1,
-                                        p.protocol.label(),
-                                        p.security.label()
-                                    )
-                                } else {
-                                    format!("{} {}", p.protocol.label(), p.security.label())
-                                };
-                                ui.label(body_text(sub_line, 11.5, TEXT_MUTED));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let ping_str = p
-                                    .last_ping_ms
-                                    .map(|ms| format!("{ms} ms"))
-                                    .unwrap_or_else(|| "—".to_string());
-                                ui.label(mono_text(ping_str, 12.0, if selected { TEXT_PRIMARY } else { TEXT_SECONDARY }));
-                            });
-                        });
-                    })
-                    .response;
-                if resp.interact(egui::Sense::click()).clicked() {
-                    self.state.active_profile_id = Some(p.id.clone());
-                    self.persist_state();
+                    let selected = self.state.active_profile_id.as_deref() == Some(p.id.as_str());
+                    let row_h = 54.0_f32;
+                    let (row_rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), row_h),
+                        egui::Sense::click(),
+                    );
+                    let hovered = resp.hovered();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+
+                    let bg = if selected {
+                        BG_ELEVATED
+                    } else if hovered {
+                        BG_HOVER
+                    } else {
+                        BG_SURFACE
+                    };
+                    let border = if selected {
+                        TEXT_PRIMARY
+                    } else if hovered {
+                        BORDER_STRONG
+                    } else {
+                        BORDER_SUBTLE
+                    };
+
+                    let painter = ui.painter();
+                    painter.rect_filled(row_rect, Rounding::same(10.0), bg);
+                    painter.rect_stroke(row_rect, Rounding::same(10.0), Stroke::new(1.0_f32, border));
+
+                    // Left: crisp 30px colored circular country flag.
+                    let flag_center = egui::Pos2::new(row_rect.left() + 28.0, row_rect.center().y);
+                    let code = p.country_code.as_deref().unwrap_or("");
+                    draw_country_flag(painter, flag_center, 15.0, code);
+
+                    // Middle: Country name + subtle 1-line subtitle.
+                    let text_x = row_rect.left() + 54.0;
+                    painter.text(
+                        egui::Pos2::new(text_x, row_rect.center().y - 8.5),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_chars(&p.name, 34),
+                        egui::FontId::new(
+                            14.0,
+                            egui::FontFamily::Name(if selected { ui_kit::FAMILY_SEMI } else { ui_kit::FAMILY_MED }.into()),
+                        ),
+                        TEXT_PRIMARY,
+                    );
+
+                    let sub_line = if let Some(s) = &p.subtitle {
+                        truncate_chars(s, 44)
+                    } else if !p.balancer_nodes.is_empty() {
+                        format!("{} узлов · {} {}", p.balancer_nodes.len() + 1, p.protocol.label(), p.security.label())
+                    } else {
+                        format!("{} {}", p.protocol.label(), p.security.label())
+                    };
+                    painter.text(
+                        egui::Pos2::new(text_x, row_rect.center().y + 10.5),
+                        egui::Align2::LEFT_CENTER,
+                        sub_line,
+                        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                        TEXT_MUTED,
+                    );
+
+                    // Right: ping in tabular monospace + active white dot.
+                    let right_x = row_rect.right() - 16.0;
+                    if selected {
+                        painter.circle_filled(egui::Pos2::new(right_x - 3.0, row_rect.center().y), 3.8, TEXT_PRIMARY);
+                    }
+                    let ping_x = if selected { right_x - 16.0 } else { right_x };
+                    let ping_str = p
+                        .last_ping_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| "—".to_string());
+                    painter.text(
+                        egui::Pos2::new(ping_x, row_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        ping_str,
+                        egui::FontId::new(12.0, egui::FontFamily::Monospace),
+                        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    );
+
+                    if resp.clicked() {
+                        let changed = self.state.active_profile_id.as_deref() != Some(p.id.as_str());
+                        self.state.active_profile_id = Some(p.id.clone());
+                        self.persist_state();
+                        if changed && self.connected && !self.busy {
+                            self.trigger_connect();
+                        }
+                    }
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
-            }
-        });
+            });
     }
 
     fn render_bypass(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(bold_text("Обход РФ и программы", 20.0, TEXT_PRIMARY));
-                ui.label(body_text("Госуслуги, банки и выбранные приложения всегда идут напрямую", 12.5, TEXT_SECONDARY));
+                ui.label(bold_text("Обход РФ и программы", 19.0, TEXT_PRIMARY));
+                ui.label(body_text("Госуслуги, банки РФ и выбранные программы всегда работают напрямую без VPN", 12.5, TEXT_SECONDARY));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut smart = self.state.bypass_config.smart_ru_enabled;
@@ -760,7 +1057,7 @@ impl Aida67App {
             });
         });
 
-        ui.add_space(16.0);
+        ui.add_space(14.0);
 
         let presets: Vec<_> = DEFAULT_RU_PRESETS.iter().take(4).collect();
         ui.columns(2, |cols| {
@@ -782,7 +1079,7 @@ impl Aida67App {
                         });
                     });
                 });
-                col.add_space(10.0);
+                col.add_space(8.0);
             }
         });
 
@@ -790,12 +1087,12 @@ impl Aida67App {
 
         surface_card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(semi_text("Программы Linux без VPN", 14.5, TEXT_PRIMARY));
+                ui.label(semi_text("Программы Linux без VPN", 14.0, TEXT_PRIMARY));
                 pill_badge(ui, &self.state.bypass_config.excluded_linux_apps.len().to_string(), false);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if styled_button(
                         ui,
-                        if self.show_only_excluded { "Все" } else { "Только без VPN" },
+                        if self.show_only_excluded { "Все программы" } else { "Только без VPN" },
                         None,
                         BtnKind::Secondary,
                         Vec2::new(0.0, 30.0),
@@ -807,7 +1104,7 @@ impl Aida67App {
                     }
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 Frame::none()
                     .fill(BG_INPUT)
@@ -822,7 +1119,7 @@ impl Aida67App {
                                 egui::TextEdit::singleline(&mut self.app_search)
                                     .frame(false)
                                     .hint_text("Поиск программы…")
-                                    .desired_width(210.0),
+                                    .desired_width(220.0),
                             );
                         });
                     });
@@ -850,10 +1147,10 @@ impl Aida67App {
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let query = self.app_search.trim().to_lowercase();
             let apps = self.installed_apps.clone();
-            egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| {
                 for app in apps {
                     let excluded_now = self.state.bypass_config.excluded_linux_apps.contains(&app.binary);
                     if self.show_only_excluded && !excluded_now {
@@ -884,7 +1181,7 @@ impl Aida67App {
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 Frame::none()
                     .fill(BG_INPUT)
@@ -895,8 +1192,8 @@ impl Aida67App {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.custom_domain_input)
                                 .frame(false)
-                                .hint_text("Свой домен (mybank.ru)")
-                                .desired_width(240.0),
+                                .hint_text("Свой домен без VPN (mybank.ru)")
+                                .desired_width(250.0),
                         );
                     });
                 if styled_button(ui, "Добавить домен", Some(IconKind::Plus), BtnKind::Secondary, Vec2::new(0.0, 32.0), true).clicked() {
@@ -924,11 +1221,11 @@ impl Aida67App {
     }
 
     fn render_logs(&mut self, ui: &mut egui::Ui) {
-        ui.label(bold_text("Журнал и настройки", 20.0, TEXT_PRIMARY));
-        ui.add_space(14.0);
+        ui.label(bold_text("Журнал и настройки ядра", 19.0, TEXT_PRIMARY));
+        ui.add_space(12.0);
 
         surface_card().show(ui, |ui| {
-            ui.label(semi_text("Ядро маршрутизации", 14.0, TEXT_PRIMARY));
+            ui.label(semi_text("Ядро маршрутизации", 13.5, TEXT_PRIMARY));
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 for pref in [
@@ -954,29 +1251,68 @@ impl Aida67App {
                 }
             });
 
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
                 let mut sp = self.state.system_proxy_enabled;
                 if toggle_switch(ui, &mut sp).changed() {
                     self.state.system_proxy_enabled = sp;
                     self.persist_state();
                 }
-                ui.label(med_text("Авто-системный прокси GNOME", 13.0, TEXT_PRIMARY));
+                ui.label(med_text("Системный прокси GNOME/KDE (резерв без TUN)", 12.5, TEXT_PRIMARY));
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if styled_button(ui, "Ссылки aida67://", Some(IconKind::Share), BtnKind::Secondary, Vec2::new(0.0, 32.0), true).clicked() {
-                        let _ = Command::new("aida67-cli").arg("install-desktop").spawn();
-                        self.set_toast("Обработчик ссылок aida67:// обновлён", false);
-                    }
-                });
+                ui.add_space(12.0);
+                if styled_button(
+                    ui,
+                    if self.tun_cap_granted { "Права TUN активны" } else { "Выдать права TUN" },
+                    Some(IconKind::Shield),
+                    if self.tun_cap_granted { BtnKind::Subtle } else { BtnKind::Primary },
+                    Vec2::new(0.0, 32.0),
+                    !self.busy && !self.tun_cap_granted,
+                )
+                .clicked()
+                {
+                    self.trigger_grant_tun_cap();
+                }
+
+                if styled_button(ui, "Ссылки aida67://", Some(IconKind::Share), BtnKind::Secondary, Vec2::new(0.0, 32.0), true).clicked() {
+                    let _ = Command::new("aida67-cli").arg("install-desktop").spawn();
+                    self.set_toast("Обработчик ссылок aida67:// обновлён", false);
+                }
             });
+
+            if !self.state.subscriptions.is_empty() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(semi_text("Управление подписками", 13.0, TEXT_PRIMARY));
+                ui.add_space(6.0);
+                let subs = self.state.subscriptions.clone();
+                for sub in subs {
+                    ui.horizontal(|ui| {
+                        ui.label(med_text(&sub.title, 12.5, TEXT_PRIMARY));
+                        ui.label(mono_text(format!("{} лок.", sub.profile_ids.len()), 11.0, TEXT_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if styled_button(ui, "Удалить", Some(IconKind::Trash), BtnKind::Danger, Vec2::new(0.0, 28.0), true).clicked() {
+                                self.state.remove_subscription(&sub.id);
+                                self.persist_state();
+                            }
+                            if styled_button(ui, "Поделиться", Some(IconKind::Share), BtnKind::Secondary, Vec2::new(0.0, 28.0), true).clicked() {
+                                self.share_target(Some(&sub.id));
+                            }
+                        });
+                    });
+                }
+            }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         let logs = self.engine.logs();
         surface_card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(semi_text("Логи движка", 14.0, TEXT_PRIMARY));
+                ui.label(semi_text("Логи движка", 13.5, TEXT_PRIMARY));
+                if !self.active_endpoints.is_empty() {
+                    ui.label(mono_text(&self.active_endpoints, 11.0, TEXT_MUTED));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if styled_button(ui, "Очистить", Some(IconKind::Trash), BtnKind::Subtle, Vec2::new(0.0, 28.0), true).clicked() {
                         self.engine.telemetry().clear_logs();
@@ -1001,7 +1337,7 @@ impl Aida67App {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
-                        .max_height(300.0)
+                        .max_height(250.0)
                         .show(ui, |ui| {
                             if logs.is_empty() {
                                 ui.label(mono_text("Ожидание подключения…", 11.5, TEXT_MUTED));
@@ -1028,10 +1364,9 @@ impl Aida67App {
         }
         let border = if *is_error { TEXT_PRIMARY } else { BORDER_STRONG };
         let message = msg.clone();
-        // Keep toast strictly inside the right workspace, never overlapping the sidebar.
-        let max_w = (ctx.screen_rect().width() - SIDEBAR_WIDTH - 48.0).clamp(240.0, 440.0);
+        let max_w = (ctx.screen_rect().width() - 48.0).clamp(240.0, 460.0);
         egui::Area::new(egui::Id::new("aida67_toast"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-22.0, -22.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
             .show(ctx, |ui| {
                 Frame::none()
                     .fill(Color32::from_rgb(0x16, 0x16, 0x1A))
@@ -1056,35 +1391,50 @@ impl eframe::App for Aida67App {
         self.drain_events();
         ctx.request_repaint_after(Duration::from_millis(if self.busy || self.connected { 120 } else { 500 }));
 
-        egui::SidePanel::left("sidebar")
-            .exact_width(SIDEBAR_WIDTH)
-            .resizable(false)
+        egui::TopBottomPanel::top("aida67_topbar")
+            .exact_height(54.0)
             .frame(
                 Frame::none()
-                    .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(16.0, 18.0))
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(20.0, 10.0))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
-            .show(ctx, |ui| self.render_sidebar(ui));
+            .show(ctx, |ui| self.render_top_bar(ui));
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_CANVAS).inner_margin(Margin::symmetric(28.0, 24.0)))
-            .show(ctx, |ui| match self.tab {
-                Tab::Start => self.render_start(ui),
-                Tab::Servers => self.render_servers(ui),
-                Tab::Bypass => self.render_bypass(ui),
-                Tab::Logs => self.render_logs(ui),
+            .frame(Frame::none().fill(BG_CANVAS).inner_margin(Margin::symmetric(22.0, 18.0)))
+            .show(ctx, |ui| match self.view {
+                View::Home => self.render_home(ui),
+                View::Bypass => self.render_bypass(ui),
+                View::Logs => self.render_logs(ui),
             });
 
         self.render_toast(ctx);
     }
 }
 
+async fn probe_exit_ip(http_proxy_url: &str) -> Option<String> {
+    let proxy = reqwest::Proxy::all(http_proxy_url).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let resp = client.get("https://api.ipify.org").send().await.ok()?;
+    let text = resp.text().await.ok()?;
+    let ip = text.trim();
+    if !ip.is_empty() && ip.len() <= 45 {
+        Some(ip.to_string())
+    } else {
+        None
+    }
+}
+
 fn strip_cell(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.label(body_text(label, 11.5, TEXT_MUTED));
-        ui.add_space(3.0);
-        ui.label(mono_text(value, 14.5, TEXT_PRIMARY));
+        ui.label(body_text(label, 11.0, TEXT_MUTED));
+        ui.add_space(2.0);
+        ui.label(mono_text(value, 13.0, TEXT_PRIMARY));
     });
 }
 
@@ -1125,15 +1475,23 @@ fn read_clipboard() -> Option<String> {
     None
 }
 
-fn set_gnome_proxy(enable: bool, socks_port: u16, http_port: u16) {
+/// Applies or clears system proxy settings across GNOME (HTTP/HTTPS/SOCKS) and KDE Plasma.
+fn set_system_proxy(enable: bool, socks_port: u16, http_port: u16) {
     if enable {
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy", "mode", "manual"]).status();
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"]).status();
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.http", "port", &http_port.to_string()]).status();
+        let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]).status();
+        let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.https", "port", &http_port.to_string()]).status();
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"]).status();
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.socks", "port", &socks_port.to_string()]).status();
+        let _ = Command::new("kwriteconfig6").args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]).status();
+        let _ = Command::new("kwriteconfig6").args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &format!("http://127.0.0.1:{http_port}")]).status();
+        let _ = Command::new("kwriteconfig6").args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &format!("http://127.0.0.1:{http_port}")]).status();
+        let _ = Command::new("kwriteconfig6").args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &format!("socks://127.0.0.1:{socks_port}")]).status();
     } else {
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy", "mode", "none"]).status();
+        let _ = Command::new("kwriteconfig6").args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).status();
     }
 }
 

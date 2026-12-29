@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::bypass::BypassConfig;
 
-/// Default local SOCKS5 proxy port.
-pub const DEFAULT_SOCKS_PORT: u16 = 10808;
-/// Default local HTTP/HTTPS CONNECT proxy port.
-pub const DEFAULT_HTTP_PORT: u16 = 10809;
+/// Default local SOCKS5 proxy port (conflict-free with Happ's 10808).
+pub const DEFAULT_SOCKS_PORT: u16 = 10867;
+/// Default local HTTP/HTTPS CONNECT proxy port (conflict-free with Happ's 10809).
+pub const DEFAULT_HTTP_PORT: u16 = 10868;
 
 /// Supported proxy outbound protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -320,13 +320,20 @@ pub struct AppState {
     /// Local HTTP CONNECT listen port.
     #[serde(default = "default_http_port")]
     pub local_http_port: u16,
-    /// Whether desktop system proxy auto-toggle is enabled.
-    #[serde(default)]
+    /// Whether desktop system proxy auto-toggle is enabled (fallback when TUN is off).
+    #[serde(default = "default_true")]
     pub system_proxy_enabled: bool,
+    /// Whether Linux system-wide TUN mode (`aida67-tun`) is enabled by default.
+    #[serde(default = "default_true")]
+    pub tun_mode_enabled: bool,
 }
 
 fn default_schema_version() -> u32 {
     1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_socks_port() -> u16 {
@@ -349,7 +356,8 @@ impl Default for AppState {
             bypass_config: BypassConfig::default(),
             local_socks_port: DEFAULT_SOCKS_PORT,
             local_http_port: DEFAULT_HTTP_PORT,
-            system_proxy_enabled: false,
+            system_proxy_enabled: true,
+            tun_mode_enabled: true,
         }
     }
 }

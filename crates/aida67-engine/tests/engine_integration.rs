@@ -40,6 +40,7 @@ async fn local_socks5_and_http_connect_relay_echo_and_count_bytes() {
             preference: EnginePreference::NativeRust,
             socks_port: 0,
             http_port: 0,
+            tun_enabled: false,
             tun_fd: None,
             protect_fn: None,
         })
@@ -94,20 +95,45 @@ async fn local_socks5_and_http_connect_relay_echo_and_count_bytes() {
 
 #[test]
 fn singbox_and_xray_configs_include_reality_and_gosuslugi_bypass() {
-    let uri = "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?security=reality&sni=www.cloudflare.com&fp=chrome&pbk=PUBKEY&sid=deadbeef&flow=xtls-rprx-vision#DE";
+    let uri = "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=deadbeef&flow=xtls-rprx-vision#DE";
     let profile = parse_profile_uri(uri, None).unwrap();
     let mut bypass = BypassConfig::default();
     bypass.excluded_linux_apps.insert("chromium".to_string());
 
-    let sb = generate_singbox_config(&profile, RoutingMode::SmartBypass, &bypass, 10808, 10809).unwrap();
+    let sb = generate_singbox_config(&profile, RoutingMode::SmartBypass, &bypass, 10867, 10868, false).unwrap();
     let sb_text = sb.to_string();
     assert!(sb_text.contains("gosuslugi.ru"));
     assert!(sb_text.contains("sberbank.ru"));
     assert!(sb_text.contains("chromium"));
-    assert!(sb_text.contains("PUBKEY"));
+    assert!(sb_text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
     assert!(sb_text.contains("xtls-rprx-vision"));
 
-    let xr = generate_xray_config(&profile, RoutingMode::SmartBypass, &bypass, 10808, 10809).unwrap();
+    let sb_tun = generate_singbox_config(&profile, RoutingMode::SmartBypass, &bypass, 10867, 10868, true).unwrap();
+    let sb_tun_text = sb_tun.to_string();
+    assert!(sb_tun_text.contains("\"type\":\"tun\""));
+    assert!(sb_tun_text.contains("aida67-tun"));
+    assert!(sb_tun_text.contains("hijack-dns"));
+
+    // Validate generated configs against the installed sing-box binary when present.
+    if let Some(bin) = aida67_engine::find_external_binary(aida67_engine::ExternalBackendKind::SingBox) {
+        for (label, cfg) in [("proxy", &sb), ("tun", &sb_tun)] {
+            let tmp = std::env::temp_dir().join(format!("aida67-check-{label}-{}.json", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_vec_pretty(cfg).unwrap()).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "sing-box check ({label}) failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let xr = generate_xray_config(&profile, RoutingMode::SmartBypass, &bypass, 10867, 10868).unwrap();
     let xr_text = xr.to_string();
     assert!(xr_text.contains("domain:gosuslugi.ru"));
     assert!(xr_text.contains("realitySettings"));
@@ -120,7 +146,7 @@ fn singbox_multi_node_location_generates_urltest_group() {
     let mut primary = parse_profile_uri(uri1, None).unwrap();
     primary.balancer_nodes.push(parse_profile_uri(uri2, None).unwrap());
 
-    let sb = generate_singbox_config(&primary, RoutingMode::SmartBypass, &BypassConfig::default(), 10808, 10809).unwrap();
+    let sb = generate_singbox_config(&primary, RoutingMode::SmartBypass, &BypassConfig::default(), 10867, 10868, false).unwrap();
     let text = sb.to_string();
     assert!(text.contains("\"type\":\"urltest\""));
     assert!(text.contains("node-0"));

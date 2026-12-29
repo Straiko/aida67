@@ -10,7 +10,9 @@ pub mod telemetry;
 
 pub use error::EngineError;
 pub use external::{
-    find_external_binary, generate_singbox_config, generate_xray_config, ExternalBackendKind,
+    detect_conflicting_vpn_interface, detect_physical_default_interface, find_external_binary,
+    generate_singbox_config, generate_xray_config, grant_tun_capability_pkexec, has_tun_capability,
+    ExternalBackendKind,
 };
 pub use runtime::{ActiveBackend, AidaEngine, EngineConfig};
 pub use telemetry::{LogEntry, LogLevel, Telemetry, TelemetrySnapshot};

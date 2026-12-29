@@ -523,6 +523,7 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStartVpn(
                 preference: pref,
                 socks_port,
                 http_port,
+                tun_enabled: false,
                 tun_fd: tun_opt,
                 protect_fn: None,
             }))

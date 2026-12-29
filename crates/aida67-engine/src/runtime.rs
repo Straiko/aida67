@@ -2,10 +2,11 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aida67_core::{BypassConfig, EnginePreference, RoutingMode, ServerProfile};
-use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -58,10 +59,27 @@ pub struct EngineConfig {
     pub socks_port: u16,
     /// Local HTTP CONNECT listen port (`0` picks an ephemeral port).
     pub http_port: u16,
+    /// Enable Linux system-wide TUN inbound (`aida67-tun`) when using `sing-box`.
+    pub tun_enabled: bool,
     /// Optional POSIX TUN file descriptor (used by Android `VpnService`).
     pub tun_fd: Option<i32>,
     /// Optional socket protection callback (Android `VpnService.protect`).
     pub protect_fn: Option<ProtectSocketFn>,
+}
+
+/// Returns `preferred` if bindable on `127.0.0.1`, otherwise picks a free ephemeral port.
+fn resolve_free_port(preferred: u16, exclude: Option<u16>) -> Result<u16, EngineError> {
+    if preferred != 0 && exclude != Some(preferred) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+            let port = listener.local_addr()?.port();
+            drop(listener);
+            return Ok(port);
+        }
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
 }
 
 struct RunningState {
@@ -171,19 +189,27 @@ impl AidaEngine {
         }
 
         let backend = match cfg.routing_mode {
-            // Direct mode always runs natively without requiring external binaries.
-            RoutingMode::Direct => ActiveBackend::NativeRust,
-            _ => Self::resolve_backend(&cfg.profile, cfg.preference)?,
+            // Direct mode always runs natively unless Linux TUN is explicitly requested with sing-box.
+            RoutingMode::Direct if !cfg.tun_enabled => ActiveBackend::NativeRust,
+            _ => {
+                if cfg.tun_enabled && find_external_binary(ExternalBackendKind::SingBox).is_some() {
+                    ActiveBackend::SingBox
+                } else {
+                    Self::resolve_backend(&cfg.profile, cfg.preference)?
+                }
+            }
         };
 
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
         let (socks_addr, http_addr) = match backend {
             ActiveBackend::NativeRust => {
+                let socks_port = resolve_free_port(cfg.socks_port, None)?;
+                let http_port = resolve_free_port(cfg.http_port, Some(socks_port))?;
                 let socks_listener =
-                    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], cfg.socks_port))).await?;
+                    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], socks_port))).await?;
                 let http_listener =
-                    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], cfg.http_port))).await?;
+                    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], http_port))).await?;
                 let socks_addr = socks_listener.local_addr()?;
                 let http_addr = http_listener.local_addr()?;
 
@@ -222,38 +248,113 @@ impl AidaEngine {
                 let binary = find_external_binary(kind).ok_or_else(|| {
                     EngineError::External(format!("{} binary disappeared", kind.binary_name()))
                 })?;
+
+                let socks_port = resolve_free_port(cfg.socks_port, None)?;
+                let http_port = resolve_free_port(cfg.http_port, Some(socks_port))?;
+                if socks_port != cfg.socks_port || http_port != cfg.http_port {
+                    self.telemetry.warn(format!(
+                        "Порты {}/{} заняты другим приложением — выбраны свободные {}/{}",
+                        cfg.socks_port, cfg.http_port, socks_port, http_port
+                    ));
+                }
+
                 let config_json = match kind {
                     ExternalBackendKind::SingBox => generate_singbox_config(
                         &cfg.profile,
                         cfg.routing_mode,
                         &cfg.bypass,
-                        cfg.socks_port,
-                        cfg.http_port,
+                        socks_port,
+                        http_port,
+                        cfg.tun_enabled,
                     )?,
                     ExternalBackendKind::Xray => generate_xray_config(
                         &cfg.profile,
                         cfg.routing_mode,
                         &cfg.bypass,
-                        cfg.socks_port,
-                        cfg.http_port,
+                        socks_port,
+                        http_port,
                     )?,
                 };
 
+                let (exit_tx, mut exit_rx) = oneshot::channel::<Result<(), String>>();
                 let ext_cancel = cancel.clone();
                 let ext_tel = self.telemetry.clone();
-                tasks.push(tokio::spawn(async move {
-                    if let Err(err) =
-                        spawn_external(kind, &binary, &config_json, ext_tel.clone(), ext_cancel)
-                            .await
-                    {
-                        ext_tel.error(format!("Внешнее ядро завершилось с ошибкой: {err}"));
+                let handle = tokio::spawn(async move {
+                    let res =
+                        spawn_external(kind, &binary, &config_json, ext_tel.clone(), ext_cancel.clone())
+                            .await;
+                    match res {
+                        Ok(()) => {
+                            let _ = exit_tx.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = exit_tx.send(Err(msg));
+                        }
                     }
-                }));
+                    // If external core crashed unexpectedly while running, reflect stopped state in telemetry.
+                    if !ext_cancel.is_cancelled() {
+                        ext_tel.mark_stopped();
+                    }
+                });
+                tasks.push(handle);
 
-                (
-                    SocketAddr::from(([127, 0, 0, 1], cfg.socks_port)),
-                    SocketAddr::from(([127, 0, 0, 1], cfg.http_port)),
-                )
+                let s_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
+                let h_addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+
+                // Condition-based readiness check: wait up to 3s for HTTP inbound to accept TCP OR fail fast on crash.
+                let mut ready = false;
+                for _ in 0..30 {
+                    match exit_rx.try_recv() {
+                        Ok(Err(err_msg)) => {
+                            cancel.cancel();
+                            for t in tasks {
+                                let _ = t.await;
+                            }
+                            return Err(EngineError::External(err_msg));
+                        }
+                        Ok(Ok(())) => {
+                            cancel.cancel();
+                            for t in tasks {
+                                let _ = t.await;
+                            }
+                            return Err(EngineError::External(format!(
+                                "{} завершился сразу после запуска",
+                                kind.binary_name()
+                            )));
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            cancel.cancel();
+                            for t in tasks {
+                                let _ = t.await;
+                            }
+                            return Err(EngineError::External(format!(
+                                "{} аварийно завершился при запуске",
+                                kind.binary_name()
+                            )));
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    if TcpStream::connect(h_addr).await.is_ok() {
+                        ready = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+
+                if !ready {
+                    cancel.cancel();
+                    for t in tasks {
+                        let _ = t.await;
+                    }
+                    return Err(EngineError::External(format!(
+                        "{} не открыл локальный порт {} за 3 сек (проверьте журнал)",
+                        kind.binary_name(),
+                        http_port
+                    )));
+                }
+
+                (s_addr, h_addr)
             }
             ActiveBackend::Stopped => unreachable!("resolve_backend never returns Stopped"),
         };

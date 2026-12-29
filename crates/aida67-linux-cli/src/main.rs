@@ -42,6 +42,8 @@ enum Commands {
         id: Option<String>,
         #[arg(long)]
         system_proxy: bool,
+        #[arg(long)]
+        tun: bool,
     },
     /// Inspect or modify smart bypass rules (Gosuslugi, banks, Linux apps).
     Bypass {
@@ -142,7 +144,7 @@ async fn main() -> Result<()> {
             };
             println!("{link}");
         }
-        Commands::Connect { id, system_proxy } => {
+        Commands::Connect { id, system_proxy, tun } => {
             let state = load_state(&cfg_dir).context("failed to load state")?;
             let profile = if let Some(target_id) = id {
                 state
@@ -167,6 +169,7 @@ async fn main() -> Result<()> {
                     preference: state.engine_pref,
                     socks_port: state.local_socks_port,
                     http_port: state.local_http_port,
+                    tun_enabled: tun,
                     tun_fd: None,
                     protect_fn: None,
                 })

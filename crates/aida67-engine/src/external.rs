@@ -51,13 +51,152 @@ pub fn find_external_binary(kind: ExternalBackendKind) -> Option<PathBuf> {
     None
 }
 
-/// Generates a `sing-box` JSON configuration with full smart RU bypass rules and excluded apps.
+/// Returns true if `iface` looks like a virtual VPN/container interface rather than a physical NIC.
+fn is_virtual_interface(iface: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "tun", "tap", "wg", "utun", "happ", "aida67", "xray", "sing", "docker", "br-", "lxc",
+        "veth", "virbr", "tailscale", "zt", "ppp", "lo",
+    ];
+    let lower = iface.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Parses `ip route show default` and returns the first physical default network interface (e.g. `wlo1`).
+pub fn detect_physical_default_interface() -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["route", "show", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "dev" {
+                if let Some(iface) = tokens.next() {
+                    if !is_virtual_interface(iface) {
+                        return Some(iface.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detects an active conflicting VPN TUN default route (such as `happ-xray`), excluding `aida67-tun`.
+pub fn detect_conflicting_vpn_interface() -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["route", "show", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "dev" {
+                if let Some(iface) = tokens.next() {
+                    let lower = iface.to_ascii_lowercase();
+                    if lower.starts_with("aida67") {
+                        continue;
+                    }
+                    if lower.starts_with("happ")
+                        || lower.starts_with("tun")
+                        || lower.starts_with("utun")
+                        || lower.starts_with("wg")
+                        || lower.starts_with("xray")
+                        || lower.starts_with("sing")
+                    {
+                        return Some(iface.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether `binary` can create a Linux TUN interface without prompting for root (`CAP_NET_ADMIN`).
+pub fn has_tun_capability(binary: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("id").arg("-u").output() {
+            if String::from_utf8_lossy(&out.stdout).trim() == "0" {
+                return true;
+            }
+        }
+        for cmd in ["/usr/sbin/getcap", "getcap"] {
+            if let Ok(out) = std::process::Command::new(cmd).arg(binary).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if text.contains("cap_net_admin") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = binary;
+        false
+    }
+}
+
+/// Requests `CAP_NET_ADMIN` once via graphical `pkexec setcap` so `sing-box` can open `aida67-tun` silently.
+pub fn grant_tun_capability_pkexec(binary: &Path) -> Result<(), EngineError> {
+    #[cfg(target_os = "linux")]
+    {
+        if has_tun_capability(binary) {
+            return Ok(());
+        }
+        let setcap_bin = if Path::new("/usr/sbin/setcap").is_file() {
+            "/usr/sbin/setcap"
+        } else {
+            "setcap"
+        };
+        let status = std::process::Command::new("pkexec")
+            .arg(setcap_bin)
+            .arg("cap_net_admin,cap_net_bind_service,cap_net_raw=+ep")
+            .arg(binary)
+            .status()
+            .map_err(|e| EngineError::External(format!("Не удалось запустить pkexec: {e}")))?;
+
+        if !status.success() {
+            return Err(EngineError::External(
+                "Выдача прав TUN отменена (или неверный пароль)".to_string(),
+            ));
+        }
+        if !has_tun_capability(binary) {
+            return Err(EngineError::External(
+                "Права cap_net_admin не применились к sing-box".to_string(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = binary;
+        Err(EngineError::Unsupported(
+            "Linux TUN недоступен на этой платформе".to_string(),
+        ))
+    }
+}
+
+/// Generates a `sing-box` 1.12+ JSON configuration with full smart RU bypass, optional system TUN, and DNS routing.
 pub fn generate_singbox_config(
     profile: &ServerProfile,
     routing_mode: RoutingMode,
     bypass: &BypassConfig,
     socks_port: u16,
     http_port: u16,
+    tun_enabled: bool,
 ) -> Result<Value, EngineError> {
     let mut outbounds: Vec<Value> = Vec::new();
     if profile.balancer_nodes.is_empty() {
@@ -82,10 +221,43 @@ pub fn generate_singbox_config(
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
 
-    let mut rules: Vec<Value> = vec![
-        json!({ "action": "sniff" }),
-        json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }),
+    let mut inbounds: Vec<Value> = vec![
+        json!({
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "listen_port": socks_port
+        }),
+        json!({
+            "type": "http",
+            "tag": "http-in",
+            "listen": "127.0.0.1",
+            "listen_port": http_port
+        }),
     ];
+    if tun_enabled {
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "aida67-tun",
+            "address": ["172.20.0.1/30"],
+            "auto_route": true,
+            "strict_route": true,
+            "stack": "system"
+        }));
+    }
+
+    let mut rules: Vec<Value> = vec![json!({ "action": "sniff" })];
+    if tun_enabled {
+        rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
+    }
+    rules.push(json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }));
+
+    let bypass_domains = if matches!(routing_mode, RoutingMode::SmartBypass) {
+        bypass.active_domains()
+    } else {
+        Vec::new()
+    };
 
     if matches!(routing_mode, RoutingMode::Direct) {
         rules.push(json!({ "action": "route", "outbound": "direct" }));
@@ -95,9 +267,12 @@ pub fn generate_singbox_config(
             rules.push(json!({ "process_name": procs, "action": "route", "outbound": "direct" }));
         }
         if matches!(routing_mode, RoutingMode::SmartBypass) {
-            let domains = bypass.active_domains();
-            if !domains.is_empty() {
-                rules.push(json!({ "domain_suffix": domains, "action": "route", "outbound": "direct" }));
+            if !bypass_domains.is_empty() {
+                rules.push(json!({
+                    "domain_suffix": bypass_domains,
+                    "action": "route",
+                    "outbound": "direct"
+                }));
             }
             if !bypass.custom_bypass_cidrs.is_empty() {
                 rules.push(json!({
@@ -115,28 +290,56 @@ pub fn generate_singbox_config(
         "proxy"
     };
 
-    Ok(json!({
-        "log": { "level": "warn", "timestamp": true },
-        "inbounds": [
+    // Pin to the physical NIC when another virtual/VPN route exists so outbound sockets never loop.
+    let mut route_obj = json!({
+        "rules": rules,
+        "final": final_outbound,
+        "default_domain_resolver": "local"
+    });
+    if let Some(phys_iface) = detect_physical_default_interface() {
+        route_obj["default_interface"] = json!(phys_iface);
+    } else {
+        route_obj["auto_detect_interface"] = json!(true);
+    }
+
+    // DNS configuration (sing-box 1.12+ typed DNS servers) so TUN & domain resolution never leak or hang.
+    let mut dns_rules: Vec<Value> = Vec::new();
+    if !bypass_domains.is_empty() {
+        dns_rules.push(json!({
+            "domain_suffix": bypass_domains,
+            "server": "local"
+        }));
+    }
+    let dns_final = if matches!(routing_mode, RoutingMode::Direct) {
+        "local"
+    } else {
+        "remote"
+    };
+    let dns_obj = json!({
+        "servers": [
             {
-                "type": "socks",
-                "tag": "socks-in",
-                "listen": "127.0.0.1",
-                "listen_port": socks_port
+                "tag": "remote",
+                "type": "https",
+                "server": "1.1.1.1",
+                "detour": "proxy"
             },
             {
-                "type": "http",
-                "tag": "http-in",
-                "listen": "127.0.0.1",
-                "listen_port": http_port
+                "tag": "local",
+                "type": "udp",
+                "server": "77.88.8.8"
             }
         ],
+        "rules": dns_rules,
+        "final": dns_final,
+        "strategy": "prefer_ipv4"
+    });
+
+    Ok(json!({
+        "log": { "level": "warn", "timestamp": true },
+        "dns": dns_obj,
+        "inbounds": inbounds,
         "outbounds": outbounds,
-        "route": {
-            "rules": rules,
-            "final": final_outbound,
-            "auto_detect_interface": true
-        }
+        "route": route_obj
     }))
 }
 
@@ -460,10 +663,10 @@ pub async fn spawn_external(
         EngineError::External(format!("failed to start {}: {e}", kind.binary_name()))
     })?;
 
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stdout) = child.stdout.take() {
         let log_tel = telemetry.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
                     log_tel.info(line);
@@ -472,19 +675,56 @@ pub async fn spawn_external(
         });
     }
 
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-        }
-        status = child.wait() => {
-            if let Ok(st) = status {
-                if !st.success() {
-                    telemetry.warn(format!("{} завершился с кодом {st}", kind.binary_name()));
+    let last_err = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let log_tel = telemetry.clone();
+        let err_buf = std::sync::Arc::clone(&last_err);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    if line.contains("FATAL") || line.contains("ERROR") || line.contains("failed") || line.contains("bind:") {
+                        if let Ok(mut b) = err_buf.lock() {
+                            *b = line.clone();
+                        }
+                        log_tel.error(line);
+                    } else {
+                        log_tel.info(line);
+                    }
                 }
             }
-        }
+        });
     }
 
+    let exit_err: Option<EngineError> = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+        status = child.wait() => {
+            // Give stderr reader a brief moment to flush final FATAL line.
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            match status {
+                Ok(st) if !st.success() => {
+                    let detail = last_err
+                        .lock()
+                        .ok()
+                        .map(|s| s.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{} завершился с кодом {st}", kind.binary_name()));
+                    telemetry.error(detail.clone());
+                    Some(EngineError::External(detail))
+                }
+                Err(e) => Some(EngineError::External(format!("{} wait error: {e}", kind.binary_name()))),
+                _ => None,
+            }
+        }
+    };
+
     let _ = tokio::fs::remove_file(&cfg_path).await;
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
     Ok(())
 }

@@ -250,6 +250,7 @@ dependencies = [
  "arboard",
  "eframe",
  "image",
+ "reqwest",
  "serde_json",
  "tokio",
 ]

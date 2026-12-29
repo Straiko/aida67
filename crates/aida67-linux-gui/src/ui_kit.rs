@@ -16,7 +16,6 @@ const FONT_MONO_BOLD: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMon
 
 // Strict monochrome palette (classic black & white editorial minimalism).
 pub const BG_CANVAS: Color32 = Color32::from_rgb(0x09, 0x09, 0x0B);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x0F);
 pub const BG_SURFACE: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x21);
 pub const BG_HOVER: Color32 = Color32::from_rgb(0x23, 0x23, 0x29);
@@ -118,8 +117,6 @@ pub fn mono_bold_text(text: impl Into<String>, size: f32, color: Color32) -> Ric
 /// Thin monochrome geometric icons (uniform 1.45px stroke).
 #[derive(Clone, Copy)]
 pub enum IconKind {
-    Start,
-    Servers,
     Shield,
     Logs,
     Share,
@@ -130,6 +127,8 @@ pub enum IconKind {
     Trash,
     Search,
     Copy,
+    Back,
+    Globe,
 }
 
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Color32) {
@@ -138,17 +137,6 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
     let stroke = Stroke::new(1.45_f32, color);
 
     match kind {
-        IconKind::Start => {
-            painter.circle_stroke(c, r, stroke);
-            painter.circle_filled(c, 1.9_f32, color);
-        }
-        IconKind::Servers => {
-            for dy in [-r * 0.56, r * 0.56] {
-                let row = Rect::from_center_size(Pos2::new(c.x, c.y + dy), Vec2::new(r * 2.0, r * 0.72));
-                painter.rect_stroke(row, Rounding::same(2.0), stroke);
-                painter.circle_filled(Pos2::new(row.left() + 4.5, row.center().y), 1.3_f32, color);
-            }
-        }
         IconKind::Shield => {
             let pts = vec![
                 Pos2::new(c.x, c.y - r),
@@ -220,6 +208,16 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
             painter.rect_stroke(back, Rounding::same(2.0), stroke);
             painter.rect_filled(front, Rounding::same(2.0), BG_SURFACE);
             painter.rect_stroke(front, Rounding::same(2.0), stroke);
+        }
+        IconKind::Back => {
+            painter.line_segment([Pos2::new(c.x + r * 0.72, c.y), Pos2::new(c.x - r * 0.65, c.y)], stroke);
+            painter.line_segment([Pos2::new(c.x - r * 0.65, c.y), Pos2::new(c.x - r * 0.12, c.y - r * 0.56)], stroke);
+            painter.line_segment([Pos2::new(c.x - r * 0.65, c.y), Pos2::new(c.x - r * 0.12, c.y + r * 0.56)], stroke);
+        }
+        IconKind::Globe => {
+            painter.circle_stroke(c, r * 0.88, stroke);
+            painter.line_segment([Pos2::new(c.x - r * 0.88, c.y), Pos2::new(c.x + r * 0.88, c.y)], stroke);
+            painter.line_segment([Pos2::new(c.x, c.y - r * 0.88), Pos2::new(c.x, c.y + r * 0.88)], stroke);
         }
     }
 }
@@ -297,37 +295,6 @@ pub fn styled_button(
     response
 }
 
-pub fn nav_item(ui: &mut Ui, label: &str, icon: IconKind, selected: bool) -> Response {
-    let desired = Vec2::new(ui.available_width(), 40.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let bg = if selected {
-        BG_ELEVATED
-    } else if response.hovered() {
-        BG_SURFACE
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if selected || response.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
-    let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(9.0), bg);
-    if selected {
-        p.rect_stroke(rect, Rounding::same(9.0), Stroke::new(1.0_f32, BORDER_STRONG));
-    }
-    let ir = Rect::from_center_size(Pos2::new(rect.left() + 20.0, rect.center().y), Vec2::splat(16.0));
-    draw_icon(p, ir, icon, fg);
-    p.text(
-        Pos2::new(rect.left() + 40.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(13.5, FontFamily::Name(if selected { FAMILY_SEMI } else { FAMILY_MED }.into())),
-        fg,
-    );
-    response
-}
-
 /// Strict monochrome pill toggle (`#FAFAFA` track with black knob when ON).
 pub fn toggle_switch(ui: &mut Ui, value: &mut bool) -> Response {
     let desired = Vec2::new(42.0, 22.0);
@@ -352,9 +319,9 @@ pub fn toggle_switch(ui: &mut Ui, value: &mut bool) -> Response {
     response
 }
 
-/// Comet-inspired orbital monochrome power button centered on its open stage.
+/// Comet-inspired orbital monochrome power button sized cleanly for the control column.
 pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response {
-    let stage = Vec2::new(420.0, 210.0);
+    let stage = Vec2::new(330.0, 186.0);
     let (stage_rect, _) = ui.allocate_exact_size(stage, Sense::hover());
     let center = stage_rect.center();
     let p = ui.painter();
@@ -363,8 +330,8 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
     let orbit_a: Vec<Pos2> = (0..=64)
         .map(|i| {
             let t = i as f32 / 64.0 * TAU;
-            let x = t.cos() * 192.0;
-            let y = t.sin() * 64.0;
+            let x = t.cos() * 156.0;
+            let y = t.sin() * 54.0;
             let rot = -0.22_f32;
             Pos2::new(center.x + x * rot.cos() - y * rot.sin(), center.y + x * rot.sin() + y * rot.cos())
         })
@@ -374,26 +341,26 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
     let orbit_b: Vec<Pos2> = (0..=64)
         .map(|i| {
             let t = i as f32 / 64.0 * TAU;
-            let x = t.cos() * 148.0;
-            let y = t.sin() * 92.0;
+            let x = t.cos() * 124.0;
+            let y = t.sin() * 78.0;
             let rot = 0.34_f32;
             Pos2::new(center.x + x * rot.cos() - y * rot.sin(), center.y + x * rot.sin() + y * rot.cos())
         })
         .collect();
     p.add(egui::Shape::closed_line(orbit_b, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 14))));
 
-    // Clickable circular button (156px diameter).
-    let btn_rect = Rect::from_center_size(center, Vec2::splat(156.0));
+    // Clickable circular button (144px diameter).
+    let btn_rect = Rect::from_center_size(center, Vec2::splat(144.0));
     let response = ui.interact(btn_rect, ui.id().with("comet_power"), Sense::click());
     let hovered = !busy && response.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let radius = 74.0;
+    let radius = 68.0;
     if connected {
         // High-contrast inverted white disk when connected.
-        p.circle_stroke(center, 83.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 90)));
+        p.circle_stroke(center, 76.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 90)));
         p.circle_filled(center, radius, INVERT_BG);
     } else {
         let fill = if hovered { BG_ELEVATED } else { BG_SURFACE };
@@ -404,13 +371,13 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
 
     if busy {
         let t = ui.input(|i| i.time) as f32;
-        draw_arc(p, center, 83.0, t * 3.0, t * 3.0 + PI * 0.65, 32, Stroke::new(1.6_f32, TEXT_PRIMARY));
+        draw_arc(p, center, 76.0, t * 3.0, t * 3.0 + PI * 0.65, 32, Stroke::new(1.6_f32, TEXT_PRIMARY));
     }
 
     let fg = if connected { INVERT_FG } else { TEXT_PRIMARY };
     let gc = Pos2::new(center.x, center.y - 10.0);
-    draw_arc(p, gc, 17.0, -PI * 0.28, PI * 1.28, 28, Stroke::new(2.4_f32, fg));
-    p.line_segment([Pos2::new(gc.x, gc.y - 21.0), Pos2::new(gc.x, gc.y - 3.0)], Stroke::new(2.4_f32, fg));
+    draw_arc(p, gc, 16.0, -PI * 0.28, PI * 1.28, 28, Stroke::new(2.3_f32, fg));
+    p.line_segment([Pos2::new(gc.x, gc.y - 19.0), Pos2::new(gc.x, gc.y - 3.0)], Stroke::new(2.3_f32, fg));
 
     let label = if busy {
         "Подключение…"
@@ -420,19 +387,18 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
         "Подключить"
     };
     p.text(
-        Pos2::new(center.x, center.y + 27.0),
+        Pos2::new(center.x, center.y + 24.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::new(12.5, FontFamily::Name(FAMILY_SEMI.into())),
+        FontId::new(12.0, FontFamily::Name(FAMILY_SEMI.into())),
         fg,
     );
     response
 }
 
 /// Fixed-width single-row segmented control (never wraps across lines).
-pub fn segmented_control(ui: &mut Ui, options: &[&str], active_idx: usize) -> Option<usize> {
-    let total_w = 408.0_f32;
-    let height = 38.0_f32;
+pub fn segmented_control(ui: &mut Ui, options: &[&str], active_idx: usize, total_w: f32) -> Option<usize> {
+    let height = 36.0_f32;
     let (outer, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
     let p = ui.painter();
     p.rect_filled(outer, Rounding::same(10.0), BG_SURFACE);
