@@ -1,0 +1,471 @@
+//! Adapter for external `sing-box` and `xray` engines (full VLESS+REALITY, XHTTP, Hysteria2, VMess).
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use aida67_core::{BypassConfig, Protocol, RoutingMode, Security, ServerProfile, Transport};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::EngineError;
+use crate::telemetry::Telemetry;
+
+/// External proxy binary kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalBackendKind {
+    /// `sing-box` 1.10+
+    SingBox,
+    /// `xray-core`
+    Xray,
+}
+
+impl ExternalBackendKind {
+    /// Canonical executable name.
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::SingBox => "sing-box",
+            Self::Xray => "xray",
+        }
+    }
+}
+
+/// Locates `sing-box` or `xray` in `~/.local/share/aida67/bin/` or system `PATH`.
+pub fn find_external_binary(kind: ExternalBackendKind) -> Option<PathBuf> {
+    let bin = kind.binary_name();
+    if let Ok(home) = std::env::var("HOME") {
+        let local_candidate = PathBuf::from(home).join(".local/share/aida67/bin").join(bin);
+        if local_candidate.is_file() {
+            return Some(local_candidate);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Generates a `sing-box` JSON configuration with full smart RU bypass rules and excluded apps.
+pub fn generate_singbox_config(
+    profile: &ServerProfile,
+    routing_mode: RoutingMode,
+    bypass: &BypassConfig,
+    socks_port: u16,
+    http_port: u16,
+) -> Result<Value, EngineError> {
+    let outbound = build_singbox_outbound(profile)?;
+    let mut rules: Vec<Value> = vec![
+        json!({ "protocol": "dns", "outbound": "direct" }),
+        json!({ "ip_is_private": true, "outbound": "direct" }),
+    ];
+
+    if matches!(routing_mode, RoutingMode::Direct) {
+        rules.push(json!({ "outbound": "direct" }));
+    } else {
+        if !bypass.excluded_linux_apps.is_empty() {
+            let procs: Vec<&str> = bypass.excluded_linux_apps.iter().map(String::as_str).collect();
+            rules.push(json!({ "process_name": procs, "outbound": "direct" }));
+        }
+        if matches!(routing_mode, RoutingMode::SmartBypass) {
+            let domains = bypass.active_domains();
+            if !domains.is_empty() {
+                rules.push(json!({ "domain_suffix": domains, "outbound": "direct" }));
+            }
+            if !bypass.custom_bypass_cidrs.is_empty() {
+                rules.push(json!({
+                    "ip_cidr": bypass.custom_bypass_cidrs,
+                    "outbound": "direct"
+                }));
+            }
+        }
+    }
+
+    let final_outbound = if matches!(routing_mode, RoutingMode::Direct) {
+        "direct"
+    } else {
+        "proxy"
+    };
+
+    Ok(json!({
+        "log": { "level": "warn", "timestamp": true },
+        "inbounds": [
+            {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": socks_port
+            },
+            {
+                "type": "http",
+                "tag": "http-in",
+                "listen": "127.0.0.1",
+                "listen_port": http_port
+            }
+        ],
+        "outbounds": [
+            outbound,
+            { "type": "direct", "tag": "direct" },
+            { "type": "block", "tag": "block" }
+        ],
+        "route": {
+            "rules": rules,
+            "final": final_outbound,
+            "auto_detect_interface": true
+        }
+    }))
+}
+
+fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError> {
+    let tls_obj = build_singbox_tls(profile);
+    let transport_obj = build_singbox_transport(profile);
+
+    let mut out = match profile.protocol {
+        Protocol::Vless => {
+            let mut obj = json!({
+                "type": "vless",
+                "tag": "proxy",
+                "server": profile.host,
+                "server_port": profile.port,
+                "uuid": profile.auth,
+            });
+            if let Some(flow) = &profile.flow {
+                if !flow.is_empty() {
+                    obj["flow"] = json!(flow);
+                }
+            }
+            obj
+        }
+        Protocol::Vmess => json!({
+            "type": "vmess",
+            "tag": "proxy",
+            "server": profile.host,
+            "server_port": profile.port,
+            "uuid": profile.auth,
+            "security": profile.method.as_deref().unwrap_or("auto"),
+        }),
+        Protocol::Trojan => json!({
+            "type": "trojan",
+            "tag": "proxy",
+            "server": profile.host,
+            "server_port": profile.port,
+            "password": profile.auth,
+        }),
+        Protocol::Shadowsocks => json!({
+            "type": "shadowsocks",
+            "tag": "proxy",
+            "server": profile.host,
+            "server_port": profile.port,
+            "method": profile.method.as_deref().unwrap_or("aes-256-gcm"),
+            "password": profile.auth,
+        }),
+        Protocol::Hysteria2 => {
+            let mut obj = json!({
+                "type": "hysteria2",
+                "tag": "proxy",
+                "server": profile.host,
+                "server_port": profile.port,
+                "password": profile.auth,
+            });
+            if let (Some(obfs), Some(obfs_pw)) = (&profile.method, &profile.pbk) {
+                if !obfs.is_empty() && !obfs_pw.is_empty() {
+                    obj["obfs"] = json!({ "type": obfs, "password": obfs_pw });
+                }
+            }
+            obj
+        }
+        Protocol::Socks5 => {
+            let mut obj = json!({
+                "type": "socks",
+                "tag": "proxy",
+                "server": profile.host,
+                "server_port": profile.port,
+                "version": "5",
+            });
+            if let Some((u, p)) = profile.auth.split_once(':') {
+                obj["username"] = json!(u);
+                obj["password"] = json!(p);
+            }
+            obj
+        }
+    };
+
+    if let Some(tls) = tls_obj {
+        out["tls"] = tls;
+    }
+    if let Some(transport) = transport_obj {
+        out["transport"] = transport;
+    }
+    Ok(out)
+}
+
+fn build_singbox_tls(profile: &ServerProfile) -> Option<Value> {
+    if matches!(profile.security, Security::None) && profile.protocol != Protocol::Hysteria2 {
+        return None;
+    }
+    let server_name = profile
+        .sni
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&profile.host);
+    let mut tls = json!({
+        "enabled": true,
+        "server_name": server_name,
+        "insecure": profile.allow_insecure,
+    });
+    if !profile.alpn.is_empty() {
+        tls["alpn"] = json!(profile.alpn);
+    }
+    if let Some(fp) = &profile.fp {
+        if !fp.is_empty() {
+            tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+        }
+    }
+    if matches!(profile.security, Security::Reality) {
+        tls["reality"] = json!({
+            "enabled": true,
+            "public_key": profile.pbk.as_deref().unwrap_or(""),
+            "short_id": profile.sid.as_deref().unwrap_or(""),
+        });
+    }
+    Some(tls)
+}
+
+fn build_singbox_transport(profile: &ServerProfile) -> Option<Value> {
+    match profile.transport {
+        Transport::Tcp => None,
+        Transport::Ws => {
+            let mut t = json!({
+                "type": "ws",
+                "path": profile.path.as_deref().unwrap_or("/"),
+            });
+            if let Some(h) = &profile.host_header {
+                if !h.is_empty() {
+                    t["headers"] = json!({ "Host": h });
+                }
+            }
+            Some(t)
+        }
+        Transport::Grpc => Some(json!({
+            "type": "grpc",
+            "service_name": profile.path.as_deref().unwrap_or(""),
+        })),
+        Transport::Xhttp => Some(json!({
+            "type": "http",
+            "path": profile.path.as_deref().unwrap_or("/"),
+        })),
+    }
+}
+
+/// Generates an `xray-core` JSON configuration with full smart RU bypass rules.
+pub fn generate_xray_config(
+    profile: &ServerProfile,
+    routing_mode: RoutingMode,
+    bypass: &BypassConfig,
+    socks_port: u16,
+    http_port: u16,
+) -> Result<Value, EngineError> {
+    let mut rules: Vec<Value> = vec![json!({
+        "type": "field",
+        "ip": ["geoip:private"],
+        "outboundTag": "direct"
+    })];
+
+    if matches!(routing_mode, RoutingMode::SmartBypass) {
+        let domains: Vec<String> = bypass
+            .active_domains()
+            .into_iter()
+            .map(|d| format!("domain:{d}"))
+            .collect();
+        if !domains.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "domain": domains,
+                "outboundTag": "direct"
+            }));
+        }
+        if !bypass.custom_bypass_cidrs.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "ip": bypass.custom_bypass_cidrs,
+                "outboundTag": "direct"
+            }));
+        }
+    }
+
+    let outbound_settings = match profile.protocol {
+        Protocol::Vless => json!({
+            "vnext": [{
+                "address": profile.host,
+                "port": profile.port,
+                "users": [{
+                    "id": profile.auth,
+                    "encryption": profile.method.as_deref().unwrap_or("none"),
+                    "flow": profile.flow.as_deref().unwrap_or(""),
+                }]
+            }]
+        }),
+        Protocol::Vmess => json!({
+            "vnext": [{
+                "address": profile.host,
+                "port": profile.port,
+                "users": [{
+                    "id": profile.auth,
+                    "security": profile.method.as_deref().unwrap_or("auto"),
+                }]
+            }]
+        }),
+        Protocol::Trojan => json!({
+            "servers": [{
+                "address": profile.host,
+                "port": profile.port,
+                "password": profile.auth,
+            }]
+        }),
+        Protocol::Shadowsocks => json!({
+            "servers": [{
+                "address": profile.host,
+                "port": profile.port,
+                "method": profile.method.as_deref().unwrap_or("aes-256-gcm"),
+                "password": profile.auth,
+            }]
+        }),
+        Protocol::Socks5 => json!({
+            "servers": [{
+                "address": profile.host,
+                "port": profile.port,
+            }]
+        }),
+        Protocol::Hysteria2 => {
+            return Err(EngineError::Unsupported(
+                "Hysteria2 is supported via sing-box, not xray".to_string(),
+            ));
+        }
+    };
+
+    let security_str = match profile.security {
+        Security::None => "none",
+        Security::Tls => "tls",
+        Security::Reality => "reality",
+    };
+    let network_str = match profile.transport {
+        Transport::Tcp => "tcp",
+        Transport::Ws => "ws",
+        Transport::Grpc => "grpc",
+        Transport::Xhttp => "xhttp",
+    };
+    let mut stream_settings = json!({
+        "network": network_str,
+        "security": security_str,
+    });
+    if matches!(profile.security, Security::Reality) {
+        stream_settings["realitySettings"] = json!({
+            "serverName": profile.sni.as_deref().unwrap_or(&profile.host),
+            "fingerprint": profile.fp.as_deref().unwrap_or("chrome"),
+            "publicKey": profile.pbk.as_deref().unwrap_or(""),
+            "shortId": profile.sid.as_deref().unwrap_or(""),
+        });
+    } else if matches!(profile.security, Security::Tls) {
+        stream_settings["tlsSettings"] = json!({
+            "serverName": profile.sni.as_deref().unwrap_or(&profile.host),
+            "allowInsecure": profile.allow_insecure,
+            "fingerprint": profile.fp.as_deref().unwrap_or("chrome"),
+        });
+    }
+
+    let first_tag = if matches!(routing_mode, RoutingMode::Direct) {
+        "direct"
+    } else {
+        "proxy"
+    };
+
+    Ok(json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [
+            { "listen": "127.0.0.1", "port": socks_port, "protocol": "socks", "settings": { "udp": true } },
+            { "listen": "127.0.0.1", "port": http_port, "protocol": "http" }
+        ],
+        "outbounds": [
+            {
+                "tag": first_tag,
+                "protocol": match profile.protocol {
+                    Protocol::Vless => "vless",
+                    Protocol::Vmess => "vmess",
+                    Protocol::Trojan => "trojan",
+                    Protocol::Shadowsocks => "shadowsocks",
+                    Protocol::Socks5 => "socks",
+                    Protocol::Hysteria2 => "freedom",
+                },
+                "settings": outbound_settings,
+                "streamSettings": stream_settings
+            },
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "block", "protocol": "blackhole" }
+        ],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": rules
+        }
+    }))
+}
+
+/// Spawns `sing-box` or `xray` with a generated JSON config and kills it cleanly on cancellation.
+pub async fn spawn_external(
+    kind: ExternalBackendKind,
+    binary: &Path,
+    config_json: &Value,
+    telemetry: Telemetry,
+    cancel: CancellationToken,
+) -> Result<(), EngineError> {
+    let cfg_path = std::env::temp_dir().join(format!("aida67-{}.json", uuid::Uuid::new_v4()));
+    let content = serde_json::to_vec_pretty(config_json)?;
+    tokio::fs::write(&cfg_path, content).await?;
+
+    let mut cmd = Command::new(binary);
+    match kind {
+        ExternalBackendKind::SingBox => {
+            cmd.arg("run").arg("-c").arg(&cfg_path);
+        }
+        ExternalBackendKind::Xray => {
+            cmd.arg("run").arg("-config").arg(&cfg_path);
+        }
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child: Child = cmd.spawn().map_err(|e| {
+        EngineError::External(format!("failed to start {}: {e}", kind.binary_name()))
+    })?;
+
+    if let Some(stderr) = child.stderr.take() {
+        let log_tel = telemetry.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    log_tel.info(line);
+                }
+            }
+        });
+    }
+
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+        }
+        status = child.wait() => {
+            if let Ok(st) = status {
+                if !st.success() {
+                    telemetry.warn(format!("{} завершился с кодом {st}", kind.binary_name()));
+                }
+            }
+        }
+    }
+
+    let _ = tokio::fs::remove_file(&cfg_path).await;
+    Ok(())
+}
