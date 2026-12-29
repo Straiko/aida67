@@ -219,6 +219,28 @@ button:focus-visible {
   pointer-events: none;
 }
 
+.hero-orbit .orbit-a {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: orbit-sway-a 18s ease-in-out infinite alternate;
+}
+
+.hero-orbit .orbit-b {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: orbit-sway-b 24s ease-in-out infinite alternate;
+}
+
+@keyframes orbit-sway-a {
+  from { transform: rotate(-11deg); }
+  to { transform: rotate(-5deg); }
+}
+
+@keyframes orbit-sway-b {
+  from { transform: rotate(8deg); }
+  to { transform: rotate(14deg); }
+}
+
 .hero-inner {
   position: relative;
   z-index: 1;
@@ -521,5 +543,10 @@ code {
   .nav a,
   .icon-btn {
     transition: none;
+  }
+
+  .hero-orbit .orbit-a,
+  .hero-orbit .orbit-b {
+    animation: none;
   }
 }

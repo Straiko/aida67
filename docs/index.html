@@ -24,6 +24,7 @@
       <nav class="nav" aria-label="Основная навигация">
         <a href="#download">Скачать</a>
         <a href="#features">Возможности</a>
+        <a href="#changelog">v0.3.4</a>
         <a href="https://github.com/Straiko/aida67" rel="noopener noreferrer" target="_blank">GitHub</a>
       </nav>
     </div>
@@ -51,8 +52,8 @@
 
     <section id="top" class="hero container">
       <svg class="hero-orbit" viewBox="0 0 960 320" fill="none" aria-hidden="true">
-        <ellipse cx="480" cy="175" rx="440" ry="118" transform="rotate(-8 480 175)" stroke="#FAFAFA" stroke-opacity="0.12" stroke-width="1"/>
-        <ellipse cx="480" cy="175" rx="330" ry="145" transform="rotate(11 480 175)" stroke="#FAFAFA" stroke-opacity="0.07" stroke-width="1"/>
+        <ellipse class="orbit-a" cx="480" cy="175" rx="440" ry="118" transform="rotate(-8 480 175)" stroke="#FAFAFA" stroke-opacity="0.14" stroke-width="1"/>
+        <ellipse class="orbit-b" cx="480" cy="175" rx="330" ry="145" transform="rotate(11 480 175)" stroke="#FAFAFA" stroke-opacity="0.08" stroke-width="1"/>
       </svg>
 
       <div class="hero-inner">
@@ -61,7 +62,7 @@
         <p class="hero-sub">Классический клиент на Rust для Android и Linux. Зарубежный трафик идёт через быстрый туннель с поддержкой REALITY, а Госуслуги и российские банки остаются напрямую по умолчанию.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#download">Скачать AIDA67</a>
-          <a class="btn btn-secondary" href="https://github.com/Straiko/aida67/releases/latest" rel="noopener noreferrer" target="_blank">Релиз v0.3.3</a>
+          <a class="btn btn-secondary" href="https://github.com/Straiko/aida67/releases/latest" rel="noopener noreferrer" target="_blank">Релиз v0.3.4</a>
         </div>
       </div>
     </section>
@@ -76,8 +77,8 @@
             <h3>Android</h3>
             <span class="badge">APK</span>
           </div>
-          <p>Нативный клиент с Rust-ядром, выбором приложений с реальными иконками, автообходом РФ и плиткой в шторке.</p>
-          <p class="platform-meta">arm64-v8a · Android 8.0+</p>
+          <p>Нативный клиент со встроенным <code translate="no">sing-box 1.14.12</code> и <code translate="no">hev-socks5-tunnel</code>, исключением приложений с реальными иконками на уровне ОС, спиннером пинга (кулдаун 5 с) и плиткой в шторке.</p>
+          <p class="platform-meta">arm64-v8a · Android 8.0–15</p>
           <a class="btn btn-primary btn-block" href="https://github.com/Straiko/aida67/releases/latest/download/aida67-android-arm64.apk">Скачать APK</a>
         </article>
 
@@ -86,7 +87,7 @@
             <h3>Linux</h3>
             <span class="badge">tar.gz</span>
           </div>
-          <p>Одноэкранный монохромный GUI на Rust (<code translate="no">egui</code>) с цветными флагами стран, системным TUN (<code translate="no">sing-box</code>), автообходом РФ и ссылками <code translate="no">aida67://</code>.</p>
+          <p>Одноэкранный монохромный GUI на Rust (<code translate="no">egui</code>) с орбитами Comet, эко-режимом в фоне, цветными флагами, TUN (<code translate="no">sing-box</code>) без запросов пароля Polkit и автообходом РФ.</p>
           <p class="platform-meta">x86_64 · Wayland / X11</p>
           <a class="btn btn-secondary btn-block" href="https://github.com/Straiko/aida67/releases/latest/download/aida67-linux-x86_64.tar.gz">Скачать для Linux</a>
           <div class="cmd-box">
@@ -125,6 +126,29 @@
         <div class="feature-item">
           <h3>Приватный обмен подпиской</h3>
           <p>Кнопка «Поделиться» кодирует ссылку внутри <code translate="no">#hash</code> браузера. Собеседник нажимает кнопку и сразу добавляет её в приложение.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="changelog" class="section container">
+      <h2 class="section-title">Что нового в <span translate="no">v0.3.4</span></h2>
+      <p class="section-sub">Последние улучшения скорости, стабильности видео и интерфейса из релизов v0.3.1–v0.3.4.</p>
+      <div class="feature-grid">
+        <div class="feature-item">
+          <h3>Плавный YouTube и быстрый старт</h3>
+          <p>Стартовый параллельный замер <code translate="no">gstatic_204</code> до открытия туннеля, липкий <code translate="no">urltest</code> (5 мин, <code translate="no">tolerance 150</code>), отказ проксируемому QUIC (<code translate="no">UDP:443</code>) и пустой <code translate="no">NOERROR</code> для <code translate="no">HTTPS/SVCB/AAAA</code>.</p>
+        </div>
+        <div class="feature-item">
+          <h3>Без запросов Polkit на Linux</h3>
+          <p>Режим <code translate="no">dns_mode: disabled</code> убирает повторные запросы пароля <code translate="no">systemd-resolved</code>; DNS перехватывается на уровне пакетов (<code translate="no">hijack-dns</code>). При закрытии окна процесс завершается чисто.</p>
+        </div>
+        <div class="feature-item">
+          <h3>Орбиты Comet и спиннер пинга</h3>
+          <p>Адаптивное окно для узких тайлов (от <code translate="no">640×520</code>), увеличенная сцена орбит, спиннер пинга в строках с кулдауном 5 с и переключатель «Анимация орбит в фоне» в разделе «Обход РФ».</p>
+        </div>
+        <div class="feature-item">
+          <h3>Готовый Android-стек в APK</h3>
+          <p>Внутри подписанного APK (v2) — <code translate="no">libaida67_android.so</code>, <code translate="no">libsingbox.so 1.14.12</code> и <code translate="no">libhev-socks5-tunnel.so</code>, исправлен тач-перехват кнопки подключения и сервис <code translate="no">specialUse</code> для Android 14/15.</p>
         </div>
       </div>
     </section>
