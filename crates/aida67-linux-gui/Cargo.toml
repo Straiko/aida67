@@ -21,8 +21,12 @@ reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[features]
+embed-singbox = []
+
 [target.'cfg(target_os = "windows")'.dependencies]
 eframe = { version = "0.29", features = ["wgpu"] }
+flate2 = "1"
 
 [lints]
 workspace = true

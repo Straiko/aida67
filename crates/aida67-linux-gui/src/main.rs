@@ -1781,7 +1781,50 @@ fn format_uptime(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+#[cfg(all(target_os = "windows", feature = "embed-singbox"))]
+const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../../../assets/sing-box-win64.exe.gz");
+
+/// Extracts the embedded `sing-box.exe` into `%LOCALAPPDATA%\aida67\bin\sing-box.exe` on first launch
+/// so Windows users can run a single standalone `AIDA67.exe` with zero archive extraction.
+#[cfg(all(target_os = "windows", feature = "embed-singbox"))]
+fn ensure_embedded_singbox() {
+    use std::io::Read;
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let bin_dir = PathBuf::from(base).join("aida67").join("bin");
+    let target = bin_dir.join("sing-box.exe");
+    let marker = bin_dir.join("sing-box.version");
+    const EXPECTED_VERSION: &str = "1.14.12";
+
+    if target.is_file()
+        && std::fs::read_to_string(&marker)
+            .map(|s| s.trim() == EXPECTED_VERSION)
+            .unwrap_or(false)
+    {
+        return;
+    }
+
+    if std::fs::create_dir_all(&bin_dir).is_err() {
+        return;
+    }
+    let tmp = bin_dir.join("sing-box.exe.tmp");
+    let mut decoder = flate2::read::GzDecoder::new(EMBEDDED_SINGBOX_GZ);
+    let mut out_bytes = Vec::new();
+    if decoder.read_to_end(&mut out_bytes).is_ok() && !out_bytes.is_empty() {
+        if std::fs::write(&tmp, &out_bytes).is_ok() {
+            let _ = std::fs::remove_file(&target);
+            if std::fs::rename(&tmp, &target).is_ok() {
+                let _ = std::fs::write(&marker, EXPECTED_VERSION);
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(all(target_os = "windows", feature = "embed-singbox"))]
+    ensure_embedded_singbox();
+
     let startup_uri = std::env::args()
         .skip(1)
         .find(|a| a.starts_with("aida67://") || a.starts_with("happ://") || a.contains("#share="));

@@ -53,6 +53,16 @@ pub fn find_external_binary(kind: ExternalBackendKind) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let local_candidate = PathBuf::from(local_app_data)
+            .join("aida67")
+            .join("bin")
+            .join(bin);
+        if local_candidate.is_file() {
+            return Some(local_candidate);
+        }
+    }
     if let Ok(lib_dir) = std::env::var("AIDA67_NATIVE_LIB_DIR") {
         let dir = PathBuf::from(lib_dir);
         let so_name = match kind {
