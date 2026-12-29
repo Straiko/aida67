@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -44,6 +45,7 @@ class AidaVpnService : VpnService() {
         val stateJson = JSONObject(NativeBridge.nativeGetState())
         val data = stateJson.optJSONObject("data")
         val bypass = data?.optJSONObject("bypass_config")
+        val httpPort = data?.optInt("local_http_port", 10809) ?: 10809
         val excludedSet = mutableSetOf<String>()
         val excludedArr: JSONArray? = bypass?.optJSONArray("excluded_apps")
         if (excludedArr != null) {
@@ -68,6 +70,11 @@ class AidaVpnService : VpnService() {
             if (isInstalled(pkg)) {
                 runCatching { builder.addDisallowedApplication(pkg) }
             }
+        }
+
+        // Route app HTTP/HTTPS traffic through our local pure-Rust proxy on Android 10+.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpPort))
         }
 
         val pfd = builder.establish()
