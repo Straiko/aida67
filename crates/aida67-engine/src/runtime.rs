@@ -465,6 +465,17 @@ impl AidaEngine {
                 }
 
                 if let Some(api_port) = ctrl_port {
+                    // For multi-node urltest groups, complete an initial real HTTP 204 probe
+                    // BEFORE declaring the tunnel ready so browser keep-alive tabs (e.g. YouTube)
+                    // open on the fastest healthy node from millisecond 0 instead of node-0.
+                    if has_balancer {
+                        let delay_path = "/group/proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=1800";
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(2400),
+                            clash_api_get_json(api_port, delay_path),
+                        )
+                        .await;
+                    }
                     let mon_tel = self.telemetry.clone();
                     let mon_cancel = cancel.clone();
                     tasks.push(tokio::spawn(async move {
@@ -558,7 +569,7 @@ async fn clash_api_get_json(port: u16, path: &str) -> Option<Value> {
     serde_json::from_str(&body[start..=end]).ok()
 }
 
-/// Streams real-time byte counters (`/traffic`) and triggers immediate end-to-end HTTP 204 health selection.
+/// Streams real-time byte counters (`/traffic`) and polls active node HTTP 204 health.
 async fn run_singbox_clash_monitor(
     port: u16,
     has_balancer: bool,
@@ -566,20 +577,25 @@ async fn run_singbox_clash_monitor(
     telemetry: Telemetry,
     cancel: CancellationToken,
 ) {
-    // 1. Trigger immediate real HTTP 204 probe at startup so DPI-frozen nodes are bypassed at second 0.
     let tel_probe = telemetry.clone();
-    let hosts_map = node_hosts.clone();
+    let hosts_map = node_hosts;
     let probe_cancel = cancel.clone();
-    tokio::spawn(async move {
-        let delay_path = if has_balancer {
-            "/group/proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=2500"
-        } else {
-            "/proxies/proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=2500"
-        };
-        let _ = clash_api_get_json(port, delay_path).await;
+    let health_fut = async move {
+        if !has_balancer {
+            let delay_path =
+                "/proxies/proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=2500";
+            let _ = tokio::select! {
+                _ = probe_cancel.cancelled() => return,
+                res = clash_api_get_json(port, delay_path) => res,
+            };
+        }
 
         loop {
-            if let Some(info) = clash_api_get_json(port, "/proxies/proxy").await {
+            let info_opt = tokio::select! {
+                _ = probe_cancel.cancelled() => break,
+                res = clash_api_get_json(port, "/proxies/proxy") => res,
+            };
+            if let Some(info) = info_opt {
                 let selected_tag = info
                     .get("now")
                     .and_then(Value::as_str)
@@ -591,7 +607,11 @@ async fn run_singbox_clash_monitor(
 
                 // Look up latest measured HTTP 204 delay for the active node.
                 let detail = if selected_tag != "proxy" {
-                    clash_api_get_json(port, &format!("/proxies/{selected_tag}")).await
+                    let proxy_path = format!("/proxies/{selected_tag}");
+                    tokio::select! {
+                        _ = probe_cancel.cancelled() => break,
+                        res = clash_api_get_json(port, &proxy_path) => res,
+                    }
                 } else {
                     Some(info)
                 };
@@ -613,35 +633,37 @@ async fn run_singbox_clash_monitor(
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
-    });
+    };
 
-    // 2. Stream 1-second byte deltas from `/traffic` so UI speed & session traffic counters work for TUN & Proxy.
+    // Stream 1-second byte deltas from `/traffic` so UI speed & session traffic counters work for TUN & Proxy.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        if let Ok(Ok(mut stream)) =
-            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await
-        {
-            let req = format!("GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
-            if stream.write_all(req.as_bytes()).await.is_ok() {
-                let mut lines = BufReader::new(stream).lines();
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        line_res = lines.next_line() => {
-                            let Ok(Some(line)) = line_res else { break; };
-                            let trimmed = line.trim();
-                            if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                                    let up = val.get("up").and_then(Value::as_u64).unwrap_or(0);
-                                    let down = val.get("down").and_then(Value::as_u64).unwrap_or(0);
-                                    if down > 0 {
-                                        telemetry.add_rx(down);
-                                    }
-                                    if up > 0 {
-                                        telemetry.add_tx(up);
+    let traffic_fut = async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Ok(Ok(mut stream)) =
+                tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await
+            {
+                let req = format!("GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+                if stream.write_all(req.as_bytes()).await.is_ok() {
+                    let mut lines = BufReader::new(stream).lines();
+                    loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            line_res = lines.next_line() => {
+                                let Ok(Some(line)) = line_res else { break; };
+                                let trimmed = line.trim();
+                                if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                        let up = val.get("up").and_then(Value::as_u64).unwrap_or(0);
+                                        let down = val.get("down").and_then(Value::as_u64).unwrap_or(0);
+                                        if down > 0 {
+                                            telemetry.add_rx(down);
+                                        }
+                                        if up > 0 {
+                                            telemetry.add_tx(up);
+                                        }
                                     }
                                 }
                             }
@@ -649,11 +671,13 @@ async fn run_singbox_clash_monitor(
                     }
                 }
             }
-        }
 
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
-    }
+    };
+
+    tokio::join!(health_fut, traffic_fut);
 }

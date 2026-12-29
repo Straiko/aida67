@@ -326,6 +326,10 @@ pub struct AppState {
     /// Whether Linux system-wide TUN mode (`aida67-tun`) is enabled by default.
     #[serde(default = "default_true")]
     pub tun_mode_enabled: bool,
+    /// Keep smooth 30 FPS orbital animation when unfocused.
+    /// When `false` (default eco mode), orbits freeze cleanly in background instead of stuttering at 1 FPS.
+    #[serde(default)]
+    pub animate_when_unfocused: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -358,6 +362,7 @@ impl Default for AppState {
             local_http_port: DEFAULT_HTTP_PORT,
             system_proxy_enabled: true,
             tun_mode_enabled: true,
+            animate_when_unfocused: false,
         }
     }
 }

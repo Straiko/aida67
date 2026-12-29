@@ -248,18 +248,19 @@ pub fn generate_singbox_config_with_api(
             outbounds.push(build_singbox_outbound(node, &tag)?);
             tags.push(tag);
         }
-        // Favor stream stability over aggressive flapping: pre-ranking + immediate startup
-        // gstatic_204 probe already skip dead nodes at second 0, while a 2m interval, 80ms
-        // tolerance, and interrupt_exist_connections=false prevent chopping live video streams.
+        // Sticky urltest policy: startup gstatic_204 probe selects the fastest healthy node before
+        // traffic starts; 5m interval + 150ms tolerance prevent mid-video flapping, and
+        // interrupt_exist_connections=true ensures YouTube keep-alive and googlevideo.com chunk
+        // requests never split across two different exit IPs when a node genuinely fails.
         outbounds.push(json!({
             "type": "urltest",
             "tag": "proxy",
             "outbounds": tags,
             "url": "https://www.gstatic.com/generate_204",
-            "interval": "2m",
-            "tolerance": 80,
+            "interval": "5m",
+            "tolerance": 150,
             "idle_timeout": "30m",
-            "interrupt_exist_connections": false
+            "interrupt_exist_connections": true
         }));
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
@@ -297,7 +298,7 @@ pub fn generate_singbox_config_with_api(
         }));
     }
 
-    let mut rules: Vec<Value> = vec![json!({ "action": "sniff" })];
+    let mut rules: Vec<Value> = vec![json!({ "action": "sniff", "timeout": "150ms" })];
     // On Android, hev-socks5-tunnel forwards UDP/TCP port 53 into sing-box's mixed inbound,
     // so hijacking DNS routes RU bypass domains via Yandex DNS and everything else via DoH.
     if tun_enabled || cfg!(target_os = "android") {
@@ -375,6 +376,15 @@ pub fn generate_singbox_config_with_api(
         dns_rules.push(json!({
             "domain_suffix": bypass_domains,
             "server": "local"
+        }));
+    }
+    // Suppress HTTPS/SVCB/AAAA records for proxied domains so browsers immediately connect over
+    // IPv4 HTTP/2 without wasting RTTs on unused IPv6 or QUIC (alpn=h3) negotiation.
+    if !matches!(routing_mode, RoutingMode::Direct) {
+        dns_rules.push(json!({
+            "query_type": ["HTTPS", "SVCB", "AAAA"],
+            "action": "predefined",
+            "rcode": "NOERROR"
         }));
     }
     let dns_final = if matches!(routing_mode, RoutingMode::Direct) {

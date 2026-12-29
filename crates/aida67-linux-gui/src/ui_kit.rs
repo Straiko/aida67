@@ -386,13 +386,14 @@ fn draw_orbit_comet(
     );
 }
 
-/// Comet-inspired animated orbital monochrome power button sized cleanly inside the control column.
-pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response {
-    let stage = Vec2::new(344.0, 194.0);
+/// Comet-inspired animated orbital monochrome power button that scales cleanly to fit narrow tiles.
+pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool, anim_time: f32) -> Response {
+    let scale = (ui.available_width().min(344.0) / 344.0).clamp(0.68, 1.0);
+    let stage = Vec2::new(344.0 * scale, 194.0 * scale);
     let (stage_rect, _) = ui.allocate_exact_size(stage, Sense::hover());
     let center = stage_rect.center();
     let p = ui.painter();
-    let t = ui.input(|i| i.time) as f32;
+    let t = anim_time;
 
     let speed = if busy {
         2.35_f32
@@ -402,11 +403,10 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
         0.52_f32
     };
 
-    // Orbit A: gently precessing tilted ellipse (bounded strictly within 344x194 so edges never clip)
-    // with a continuous 360-degree orbiting Comet streak.
+    // Orbit A: gently precessing tilted ellipse scaled strictly within stage_rect so edges never clip.
     let rot_a = -0.21_f32 + 0.13_f32 * (t * 0.48 * speed).sin();
-    let rx_a = 144.0_f32;
-    let ry_a = 50.0_f32;
+    let rx_a = 144.0_f32 * scale;
+    let ry_a = 50.0_f32 * scale;
     let orbit_a: Vec<Pos2> = (0..=64)
         .map(|i| ellipse_point(center, rx_a, ry_a, rot_a, i as f32 / 64.0 * TAU))
         .collect();
@@ -428,8 +428,8 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
 
     // Orbit B: counter-precessing ellipse with counter-rotating Comet streak.
     let rot_b = 0.31_f32 - 0.13_f32 * (t * 0.39 * speed).cos();
-    let rx_b = 116.0_f32;
-    let ry_b = 68.0_f32;
+    let rx_b = 116.0_f32 * scale;
+    let ry_b = 68.0_f32 * scale;
     let orbit_b: Vec<Pos2> = (0..=64)
         .map(|i| ellipse_point(center, rx_b, ry_b, rot_b, i as f32 / 64.0 * TAU))
         .collect();
@@ -450,7 +450,7 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
     );
 
     // Inner full-360 rotating segmented orbital ring hugging the power button.
-    let ring_r = 77.5_f32;
+    let ring_r = 77.5_f32 * scale;
     let ring_rot = t * 0.65 * speed;
     let ring_alpha = if connected { 110 } else if busy { 160 } else { 52 };
     for k in 0..3 {
@@ -466,15 +466,15 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
         );
     }
 
-    // Clickable circular button (140px diameter).
-    let btn_rect = Rect::from_center_size(center, Vec2::splat(140.0));
+    // Clickable circular button.
+    let btn_rect = Rect::from_center_size(center, Vec2::splat(140.0 * scale));
     let response = ui.interact(btn_rect, ui.id().with("comet_power"), Sense::click());
     let hovered = !busy && response.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let radius = 66.0;
+    let radius = 66.0 * scale;
     if connected {
         p.circle_filled(center, radius, INVERT_BG);
     } else {
@@ -488,7 +488,7 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
         draw_arc(
             p,
             center,
-            73.5,
+            73.5 * scale,
             t * 3.4,
             t * 3.4 + PI * 0.72,
             28,
@@ -497,9 +497,12 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
     }
 
     let fg = if connected { INVERT_FG } else { TEXT_PRIMARY };
-    let gc = Pos2::new(center.x, center.y - 10.0);
-    draw_arc(p, gc, 15.5, -PI * 0.28, PI * 1.28, 28, Stroke::new(2.3_f32, fg));
-    p.line_segment([Pos2::new(gc.x, gc.y - 18.5), Pos2::new(gc.x, gc.y - 3.0)], Stroke::new(2.3_f32, fg));
+    let gc = Pos2::new(center.x, center.y - 10.0 * scale);
+    draw_arc(p, gc, 15.5 * scale, -PI * 0.28, PI * 1.28, 28, Stroke::new(2.3_f32 * scale.max(0.82), fg));
+    p.line_segment(
+        [Pos2::new(gc.x, gc.y - 18.5 * scale), Pos2::new(gc.x, gc.y - 3.0 * scale)],
+        Stroke::new(2.3_f32 * scale.max(0.82), fg),
+    );
 
     let label = if busy {
         "Подключение…"
@@ -509,10 +512,10 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
         "Подключить"
     };
     p.text(
-        Pos2::new(center.x, center.y + 23.5),
+        Pos2::new(center.x, center.y + 23.5 * scale),
         Align2::CENTER_CENTER,
         label,
-        FontId::new(12.0, FontFamily::Name(FAMILY_SEMI.into())),
+        FontId::new((12.0 * scale).max(10.5), FontFamily::Name(FAMILY_SEMI.into())),
         fg,
     );
     response

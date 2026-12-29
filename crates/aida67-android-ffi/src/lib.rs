@@ -537,14 +537,18 @@ fn start_hev_tunnel(c: &BridgeContext, tun_fd: i32, socks_port: u16) -> Result<(
         if handle.is_null() {
             return Err(format!("Не найден модуль TUN ({})", so_path.display()));
         }
-        let main_sym = CString::new("hev_socks5_tunnel_main_from_str").unwrap();
-        let quit_sym = CString::new("hev_socks5_tunnel_quit").unwrap();
-        let m_ptr = libc::dlsym(handle, main_sym.as_ptr());
-        let q_ptr = libc::dlsym(handle, quit_sym.as_ptr());
+        // SAFETY: `libhev-socks5-tunnel.so` is bundled from heiher/hev-socks5-tunnel and exports
+        // `hev_socks5_tunnel_main_from_str(const uint8_t*, uint32_t, int)` and
+        // `hev_socks5_tunnel_quit(void)`.
+        let m_ptr = libc::dlsym(handle, c"hev_socks5_tunnel_main_from_str".as_ptr());
+        let q_ptr = libc::dlsym(handle, c"hev_socks5_tunnel_quit".as_ptr());
         if m_ptr.is_null() || q_ptr.is_null() {
             return Err("Не найдены символы hev_socks5_tunnel".to_string());
         }
-        (std::mem::transmute(m_ptr), std::mem::transmute(q_ptr))
+        (
+            std::mem::transmute::<*mut libc::c_void, HevMainFromStrFn>(m_ptr),
+            std::mem::transmute::<*mut libc::c_void, HevQuitFn>(q_ptr),
+        )
     };
 
     let dup_fd = unsafe { libc::dup(tun_fd) };

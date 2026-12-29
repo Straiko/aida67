@@ -132,6 +132,9 @@ fn singbox_and_xray_configs_include_reality_and_gosuslugi_bypass() {
     assert!(sb_tun_text.contains("\"network\":\"udp\""));
     assert!(sb_tun_text.contains("\"port\":443"));
     assert!(sb_tun_text.contains("\"action\":\"reject\""));
+    assert!(sb_tun_text.contains("\"HTTPS\",\"SVCB\",\"AAAA\""));
+    assert!(sb_tun_text.contains("\"action\":\"predefined\""));
+    assert!(sb_tun_text.contains("\"timeout\":\"150ms\""));
 
     let sb_direct = generate_singbox_config(
         &profile,
@@ -179,9 +182,9 @@ fn singbox_multi_node_location_generates_urltest_group() {
     let sb = generate_singbox_config(&primary, RoutingMode::SmartBypass, &BypassConfig::default(), 10867, 10868, false).unwrap();
     let text = sb.to_string();
     assert!(text.contains("\"type\":\"urltest\""));
-    assert!(text.contains("\"interval\":\"2m\""));
-    assert!(text.contains("\"tolerance\":80"));
-    assert!(text.contains("\"interrupt_exist_connections\":false"));
+    assert!(text.contains("\"interval\":\"5m\""));
+    assert!(text.contains("\"tolerance\":150"));
+    assert!(text.contains("\"interrupt_exist_connections\":true"));
     assert!(text.contains("node-0"));
     assert!(text.contains("node-1"));
 }

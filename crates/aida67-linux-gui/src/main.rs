@@ -96,6 +96,7 @@ struct Aida67App {
     toast: Option<(String, bool, Instant)>,
     icon_tex: Option<TextureHandle>,
     show_only_excluded: bool,
+    last_anim_time: f32,
 }
 
 impl Aida67App {
@@ -157,6 +158,7 @@ impl Aida67App {
             toast: None,
             icon_tex,
             show_only_excluded: false,
+            last_anim_time: 0.0,
         };
 
         if let Some(uri) = startup_uri {
@@ -623,8 +625,12 @@ impl Aida67App {
     fn render_home(&mut self, ui: &mut egui::Ui) {
         let total_w = ui.available_width();
         let total_h = ui.available_height();
-        let left_w = LEFT_COL_W.min(total_w * 0.42);
-        let right_w = (total_w - left_w - 20.0).max(320.0);
+        let gap = 16.0_f32;
+        // Never force right_w above the remaining viewport width so tiled Niri windows never clip.
+        let left_w = (total_w * 0.41)
+            .clamp(220.0, LEFT_COL_W)
+            .min((total_w - 220.0 - gap).max(200.0));
+        let right_w = (total_w - left_w - gap).max(180.0);
 
         ui.horizontal_top(|ui| {
             // LEFT COLUMN — Power stage, active country, TUN/Bypass controls, verified IP, Share.
@@ -636,7 +642,7 @@ impl Aida67App {
                 },
             );
 
-            ui.add_space(20.0);
+            ui.add_space(gap);
 
             // RIGHT COLUMN — Subscription bar, search, and scrollable country list with circular flags.
             ui.allocate_ui_with_layout(
@@ -651,10 +657,10 @@ impl Aida67App {
 
     fn render_control_column(&mut self, ui: &mut egui::Ui, col_w: f32) {
         let snap = self.engine.snapshot();
-        let inner_w = (col_w - 8.0).max(260.0);
+        let inner_w = (col_w - 8.0).max(196.0);
 
-        // 1. Comet orbital power dial.
-        let dial = comet_power_button(ui, self.connected, self.busy);
+        // 1. Comet orbital power dial (uses frozen last_anim_time in eco background mode).
+        let dial = comet_power_button(ui, self.connected, self.busy, self.last_anim_time);
         if dial.clicked() && !self.busy {
             if self.connected {
                 self.trigger_disconnect();
@@ -727,7 +733,7 @@ impl Aida67App {
                         });
                         if let Some(node_host) = &snap.active_node {
                             ui.label(mono_text(
-                                format!("Узел: {} · авто-фейловер 30с", truncate_chars(node_host, 28)),
+                                format!("Узел: {} · авто-фейловер 5м", truncate_chars(node_host, 28)),
                                 10.5,
                                 TEXT_MUTED,
                             ));
@@ -890,6 +896,7 @@ impl Aida67App {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let cd = self.ping_cooldown_secs_left();
                 let ping_label = if self.pinging {
                     "Пинг…".to_string()
@@ -898,13 +905,14 @@ impl Aida67App {
                 } else {
                     "Пинг".to_string()
                 };
+                let ping_w = if cd > 0 { 88.0 } else { 72.0 };
                 let can_ping = !self.pinging && cd == 0 && !self.busy && !self.state.profiles.is_empty();
                 if styled_button(
                     ui,
                     &ping_label,
                     Some(IconKind::Zap),
                     BtnKind::Secondary,
-                    Vec2::new(92.0, 32.0),
+                    Vec2::new(ping_w, 30.0),
                     can_ping,
                 )
                 .clicked()
@@ -919,7 +927,7 @@ impl Aida67App {
                         "Обновить",
                         Some(IconKind::Refresh),
                         BtnKind::Secondary,
-                        Vec2::new(0.0, 32.0),
+                        Vec2::new(0.0, 30.0),
                         !self.busy,
                     )
                     .clicked()
@@ -933,7 +941,7 @@ impl Aida67App {
                     if self.show_import_drawer { "Скрыть" } else { "Добавить" },
                     Some(IconKind::Plus),
                     if self.show_import_drawer { BtnKind::Primary } else { BtnKind::Secondary },
-                    Vec2::new(0.0, 32.0),
+                    Vec2::new(0.0, 30.0),
                     true,
                 )
                 .clicked()
@@ -1059,9 +1067,10 @@ impl Aida67App {
                     }
 
                     let selected = self.state.active_profile_id.as_deref() == Some(p.id.as_str());
+                    let row_w = (ui.available_width() - 4.0).max(160.0);
                     let row_h = 54.0_f32;
                     let (row_rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), row_h),
+                        Vec2::new(row_w, row_h),
                         egui::Sense::click(),
                     );
                     let hovered = resp.hovered();
@@ -1094,11 +1103,13 @@ impl Aida67App {
                     draw_country_flag(painter, flag_center, 15.0, code);
 
                     // Middle: Country name + subtle 1-line subtitle.
+                    let name_max = ((row_w - 138.0) / 7.6).clamp(12.0, 34.0) as usize;
+                    let sub_max = ((row_w - 138.0) / 6.0).clamp(14.0, 44.0) as usize;
                     let text_x = row_rect.left() + 54.0;
                     painter.text(
                         egui::Pos2::new(text_x, row_rect.center().y - 8.5),
                         egui::Align2::LEFT_CENTER,
-                        truncate_chars(&p.name, 34),
+                        truncate_chars(&p.name, name_max),
                         egui::FontId::new(
                             14.0,
                             egui::FontFamily::Name(if selected { ui_kit::FAMILY_SEMI } else { ui_kit::FAMILY_MED }.into()),
@@ -1107,7 +1118,7 @@ impl Aida67App {
                     );
 
                     let sub_line = if let Some(s) = &p.subtitle {
-                        truncate_chars(s, 44)
+                        truncate_chars(s, sub_max)
                     } else if !p.balancer_nodes.is_empty() {
                         format!("{} узлов · {} {}", p.balancer_nodes.len() + 1, p.protocol.label(), p.security.label())
                     } else {
@@ -1181,6 +1192,30 @@ impl Aida67App {
         });
 
         ui.add_space(14.0);
+
+        // Background animation mode toggle (controls unfocused FPS vs frozen eco state).
+        surface_card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 60.0).max(180.0));
+                    ui.label(semi_text("Анимация орбит в фоне", 13.5, TEXT_PRIMARY));
+                    ui.label(body_text(
+                        "Выкл — орбиты замирают без фокуса (без лагов и лишнего CPU). Вкл — плавные 30 FPS всегда.",
+                        12.0,
+                        TEXT_MUTED,
+                    ));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut bg_anim = self.state.animate_when_unfocused;
+                    if toggle_switch(ui, &mut bg_anim).changed() {
+                        self.state.animate_when_unfocused = bg_anim;
+                        self.persist_state();
+                    }
+                });
+            });
+        });
+
+        ui.add_space(10.0);
 
         let presets: Vec<_> = DEFAULT_RU_PRESETS.iter().take(4).collect();
         ui.columns(2, |cols| {
@@ -1527,11 +1562,18 @@ impl eframe::App for Aida67App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         let focused = ctx.input(|i| i.focused);
-        // Smooth 30-40 FPS orbital & ping spinner animation while the window is focused;
-        // throttle to 1 Hz in the background so idle CPU stays near 0% while browsing or gaming.
+        let should_animate = self.busy
+            || self.pinging
+            || self.speed_testing
+            || ((focused || self.state.animate_when_unfocused) && self.view == View::Home);
+        if should_animate {
+            self.last_anim_time = ctx.input(|i| i.time) as f32;
+        }
+        // Keep 30-40 FPS when animating (focused OR user enabled background animation);
+        // otherwise freeze last_anim_time cleanly and refresh telemetry at 1 Hz with zero stutter.
         let repaint_ms = if self.busy || self.pinging || self.speed_testing {
             25
-        } else if focused && self.view == View::Home {
+        } else if (focused || self.state.animate_when_unfocused) && self.view == View::Home {
             33
         } else if self.ping_cooldown_secs_left() > 0 || self.connected {
             1000
@@ -1718,7 +1760,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AIDA67")
         .with_inner_size([1020.0, 660.0])
-        .with_min_inner_size([840.0, 560.0]);
+        .with_min_inner_size([640.0, 520.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
