@@ -28,10 +28,13 @@ use flags::draw_country_flag;
 use tokio::runtime::Runtime;
 use ui_kit::{
     body_text, bold_text, comet_power_button, configure_fonts, configure_theme, draw_icon,
-    med_text, mono_text, pill_badge, segmented_control, semi_text, styled_button, surface_card,
-    toggle_switch, BtnKind, IconKind, BG_CANVAS, BG_ELEVATED, BG_HOVER, BG_INPUT, BG_SURFACE,
-    BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    draw_ping_spinner, med_text, mono_text, pill_badge, segmented_control, semi_text,
+    styled_button, surface_card, toggle_switch, BtnKind, IconKind, BG_CANVAS, BG_ELEVATED,
+    BG_HOVER, BG_INPUT, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
+
+const PING_COOLDOWN: Duration = Duration::from_secs(5);
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/aida67-256.png");
 const LEFT_COL_W: f32 = 368.0;
@@ -45,6 +48,8 @@ enum View {
 
 enum BgEvent {
     StateUpdated { state: AppState, toast: String },
+    PingFinished { state: AppState, toast: String },
+    PingError(String),
     Error(String),
     Connected {
         backend: String,
@@ -54,6 +59,7 @@ enum BgEvent {
         notice: Option<String>,
     },
     ExitIpVerified(String),
+    SpeedMeasured(String),
     Disconnected,
     CapabilityUpdated(bool, String),
 }
@@ -68,9 +74,14 @@ struct Aida67App {
     connected: bool,
     tun_active: bool,
     busy: bool,
+    pinging: bool,
+    ping_cooldown_until: Option<Instant>,
     active_backend: String,
     active_endpoints: String,
+    active_http_proxy: Option<String>,
     verified_exit_ip: Option<String>,
+    speed_test_result: Option<String>,
+    speed_testing: bool,
     conflicting_vpn: Option<String>,
     last_conflict_check: Instant,
     tun_cap_granted: bool,
@@ -124,9 +135,14 @@ impl Aida67App {
             connected: false,
             tun_active: false,
             busy: false,
+            pinging: false,
+            ping_cooldown_until: None,
             active_backend: "stopped".to_string(),
             active_endpoints: String::new(),
+            active_http_proxy: None,
             verified_exit_ip: None,
+            speed_test_result: None,
+            speed_testing: false,
             conflicting_vpn,
             last_conflict_check: Instant::now(),
             tun_cap_granted,
@@ -183,6 +199,17 @@ impl Aida67App {
                     }
                     self.set_toast(toast, false);
                 }
+                BgEvent::PingFinished { state, toast } => {
+                    self.pinging = false;
+                    self.ping_cooldown_until = Some(Instant::now() + PING_COOLDOWN);
+                    self.state = state;
+                    self.set_toast(toast, false);
+                }
+                BgEvent::PingError(msg) => {
+                    self.pinging = false;
+                    self.ping_cooldown_until = Some(Instant::now() + PING_COOLDOWN);
+                    self.set_toast(msg, true);
+                }
                 BgEvent::Error(msg) => {
                     self.busy = false;
                     self.set_toast(msg, true);
@@ -198,8 +225,10 @@ impl Aida67App {
                     self.connected = true;
                     self.tun_active = tun_active;
                     self.active_backend = backend;
+                    self.active_http_proxy = Some(format!("http://{http}"));
                     self.active_endpoints = format!("SOCKS5 {socks} · HTTP {http}");
                     self.verified_exit_ip = None;
+                    self.speed_test_result = None;
                     if let Some(n) = notice {
                         self.set_toast(n, false);
                     } else if tun_active {
@@ -213,13 +242,22 @@ impl Aida67App {
                         self.verified_exit_ip = Some(ip);
                     }
                 }
+                BgEvent::SpeedMeasured(summary) => {
+                    self.speed_testing = false;
+                    if self.connected {
+                        self.speed_test_result = Some(summary);
+                    }
+                }
                 BgEvent::Disconnected => {
                     self.busy = false;
                     self.connected = false;
                     self.tun_active = false;
                     self.active_backend = "stopped".to_string();
                     self.active_endpoints.clear();
+                    self.active_http_proxy = None;
                     self.verified_exit_ip = None;
+                    self.speed_test_result = None;
+                    self.speed_testing = false;
                     self.set_toast("Отключено", false);
                 }
                 BgEvent::CapabilityUpdated(ok, msg) => {
@@ -310,22 +348,41 @@ impl Aida67App {
         });
     }
 
+    fn ping_cooldown_secs_left(&self) -> u64 {
+        let Some(until) = self.ping_cooldown_until else {
+            return 0;
+        };
+        let now = Instant::now();
+        if until <= now {
+            0
+        } else {
+            // Use ceiling so an exact 5.00s remaining renders as "5с", never "6с".
+            (until - now).as_secs_f32().ceil() as u64
+        }
+    }
+
     fn trigger_ping_all(&mut self) {
+        if self.pinging || self.ping_cooldown_secs_left() > 0 {
+            return;
+        }
         if self.state.profiles.is_empty() {
             self.set_toast("Сначала добавьте подписку", true);
             return;
         }
-        self.busy = true;
+        self.pinging = true;
         let cfg_dir = self.cfg_dir.clone();
         let mut st = self.state.clone();
         let events = Arc::clone(&self.events);
         self.rt.spawn(async move {
             let reachable = ping_profiles(&mut st.profiles, Duration::from_secs(3)).await;
-            let _ = save_state(&cfg_dir, &st);
+            if let Err(e) = save_state(&cfg_dir, &st) {
+                Self::push_event(&events, BgEvent::PingError(e.to_string()));
+                return;
+            }
             let total = st.profiles.len();
             Self::push_event(
                 &events,
-                BgEvent::StateUpdated {
+                BgEvent::PingFinished {
                     state: st,
                     toast: format!("Пинг завершён: {reachable} из {total} доступны"),
                 },
@@ -624,20 +681,30 @@ impl Aida67App {
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.label(semi_text(truncate_chars(&p.name, 26), 15.0, TEXT_PRIMARY));
-                            let ping = p
-                                .last_ping_ms
-                                .map(|ms| format!("{ms} ms"))
-                                .unwrap_or_else(|| "—".to_string());
                             let nodes = if p.balancer_nodes.is_empty() {
                                 format!("{} {}", p.protocol.label(), p.security.label())
                             } else {
                                 format!("{} узл. · {} {}", p.balancer_nodes.len() + 1, p.protocol.label(), p.security.label())
                             };
-                            ui.label(mono_text(format!("{nodes} · {ping}"), 11.0, TEXT_SECONDARY));
+                            if self.pinging {
+                                ui.horizontal(|ui| {
+                                    ui.label(mono_text(format!("{nodes} · "), 11.0, TEXT_SECONDARY));
+                                    let (sp_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                                    let t = ui.input(|i| i.time) as f32;
+                                    draw_ping_spinner(ui.painter(), sp_r.center(), 4.8, t, 0.0);
+                                    ui.label(mono_text("замер пинга…", 11.0, TEXT_PRIMARY));
+                                });
+                            } else {
+                                let ping = p
+                                    .last_ping_ms
+                                    .map(|ms| format!("{ms} ms"))
+                                    .unwrap_or_else(|| "—".to_string());
+                                ui.label(mono_text(format!("{nodes} · {ping}"), 11.0, TEXT_SECONDARY));
+                            }
                         });
                     });
 
-                    // Live verified IP proof row when connected.
+                    // Live verified IP + active node HTTP RTT + 1-click speed benchmark.
                     if self.connected {
                         ui.add_space(8.0);
                         ui.separator();
@@ -647,12 +714,45 @@ impl Aida67App {
                             draw_icon(ui.painter(), ir, IconKind::Globe, TEXT_PRIMARY);
                             match &self.verified_exit_ip {
                                 Some(ip) => {
-                                    ui.label(body_text("IP выхода:", 11.5, TEXT_SECONDARY));
-                                    ui.label(mono_text(ip, 12.0, TEXT_PRIMARY));
+                                    let rtt_part = snap
+                                        .http_rtt_ms
+                                        .map(|ms| format!(" · HTTP {ms} ms"))
+                                        .unwrap_or_default();
+                                    ui.label(mono_text(format!("IP {ip}{rtt_part}"), 11.5, TEXT_PRIMARY));
                                 }
                                 None => {
                                     ui.label(mono_text("Проверка IP выхода…", 11.5, TEXT_MUTED));
                                 }
+                            }
+                        });
+                        if let Some(node_host) = &snap.active_node {
+                            ui.label(mono_text(
+                                format!("Узел: {} · авто-фейловер 30с", truncate_chars(node_host, 28)),
+                                10.5,
+                                TEXT_MUTED,
+                            ));
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let btn_lbl = if self.speed_testing {
+                                "Замер…"
+                            } else {
+                                "Тест скорости"
+                            };
+                            if styled_button(
+                                ui,
+                                btn_lbl,
+                                Some(IconKind::Zap),
+                                BtnKind::Secondary,
+                                Vec2::new(124.0, 28.0),
+                                !self.speed_testing,
+                            )
+                            .clicked()
+                            {
+                                self.trigger_speed_test();
+                            }
+                            if let Some(res) = &self.speed_test_result {
+                                ui.label(mono_text(res, 11.0, TEXT_PRIMARY));
                             }
                         });
                     }
@@ -790,15 +890,25 @@ impl Aida67App {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let cd = self.ping_cooldown_secs_left();
+                let ping_label = if self.pinging {
+                    "Пинг…".to_string()
+                } else if cd > 0 {
+                    format!("Пинг ({cd}с)")
+                } else {
+                    "Пинг".to_string()
+                };
+                let can_ping = !self.pinging && cd == 0 && !self.busy && !self.state.profiles.is_empty();
                 if styled_button(
                     ui,
-                    "Пинг",
+                    &ping_label,
                     Some(IconKind::Zap),
                     BtnKind::Secondary,
-                    Vec2::new(0.0, 32.0),
-                    !self.busy && !self.state.profiles.is_empty(),
+                    Vec2::new(92.0, 32.0),
+                    can_ping,
                 )
                 .clicked()
+                    && can_ping
                 {
                     self.trigger_ping_all();
                 }
@@ -934,11 +1044,12 @@ impl Aida67App {
         // Scrollable country & location list with crisp colored circular flags.
         let q = self.server_search.trim().to_lowercase();
         let profiles = self.state.profiles.clone();
+        let anim_t = ui.input(|i| i.time) as f32;
         egui::ScrollArea::vertical()
             .id_salt("locations_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for p in profiles {
+                for (row_idx, p) in profiles.into_iter().enumerate() {
                     if !q.is_empty()
                         && !p.name.to_lowercase().contains(&q)
                         && !p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
@@ -1010,23 +1121,35 @@ impl Aida67App {
                         TEXT_MUTED,
                     );
 
-                    // Right: ping in tabular monospace + active white dot.
+                    // Right: live animated ping loader while measuring, or tabular monospace ping + active dot.
                     let right_x = row_rect.right() - 16.0;
                     if selected {
                         painter.circle_filled(egui::Pos2::new(right_x - 3.0, row_rect.center().y), 3.8, TEXT_PRIMARY);
                     }
                     let ping_x = if selected { right_x - 16.0 } else { right_x };
-                    let ping_str = p
-                        .last_ping_ms
-                        .map(|ms| format!("{ms} ms"))
-                        .unwrap_or_else(|| "—".to_string());
-                    painter.text(
-                        egui::Pos2::new(ping_x, row_rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        ping_str,
-                        egui::FontId::new(12.0, egui::FontFamily::Monospace),
-                        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                    );
+                    if self.pinging {
+                        let spin_c = egui::Pos2::new(ping_x - 7.0, row_rect.center().y);
+                        draw_ping_spinner(painter, spin_c, 5.5, anim_t, row_idx as f32 * 0.32);
+                        painter.text(
+                            egui::Pos2::new(ping_x - 18.0, row_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            "пинг…",
+                            egui::FontId::new(11.5, egui::FontFamily::Monospace),
+                            TEXT_SECONDARY,
+                        );
+                    } else {
+                        let ping_str = p
+                            .last_ping_ms
+                            .map(|ms| format!("{ms} ms"))
+                            .unwrap_or_else(|| "—".to_string());
+                        painter.text(
+                            egui::Pos2::new(ping_x, row_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            ping_str,
+                            egui::FontId::new(12.0, egui::FontFamily::Monospace),
+                            if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        );
+                    }
 
                     if resp.clicked() {
                         let changed = self.state.active_profile_id.as_deref() != Some(p.id.as_str());
@@ -1354,6 +1477,20 @@ impl Aida67App {
         });
     }
 
+    fn trigger_speed_test(&mut self) {
+        let Some(proxy_url) = self.active_http_proxy.clone() else {
+            return;
+        };
+        self.speed_testing = true;
+        let events = Arc::clone(&self.events);
+        self.rt.spawn(async move {
+            let summary = measure_tunnel_speed(&proxy_url)
+                .await
+                .unwrap_or_else(|| "таймаут замера".to_string());
+            Self::push_event(&events, BgEvent::SpeedMeasured(summary));
+        });
+    }
+
     fn render_toast(&mut self, ctx: &egui::Context) {
         let Some((msg, is_error, at)) = self.toast.as_ref() else {
             return;
@@ -1389,7 +1526,19 @@ impl Aida67App {
 impl eframe::App for Aida67App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
-        ctx.request_repaint_after(Duration::from_millis(if self.busy || self.connected { 120 } else { 500 }));
+        let focused = ctx.input(|i| i.focused);
+        // Smooth 30-40 FPS orbital & ping spinner animation while the window is focused;
+        // throttle to 1 Hz in the background so idle CPU stays near 0% while browsing or gaming.
+        let repaint_ms = if self.busy || self.pinging || self.speed_testing {
+            25
+        } else if focused && self.view == View::Home {
+            33
+        } else if self.ping_cooldown_secs_left() > 0 || self.connected {
+            1000
+        } else {
+            2000
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         egui::TopBottomPanel::top("aida67_topbar")
             .exact_height(54.0)
@@ -1411,6 +1560,33 @@ impl eframe::App for Aida67App {
 
         self.render_toast(ctx);
     }
+}
+
+async fn measure_tunnel_speed(http_proxy_url: &str) -> Option<String> {
+    let proxy = reqwest::Proxy::all(http_proxy_url).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()?;
+
+    // Warm connection + measure real HTTP 204 round-trip latency.
+    let _ = client.get("https://www.gstatic.com/generate_204").send().await.ok()?;
+    let t_rtt = Instant::now();
+    let _ = client.get("https://www.gstatic.com/generate_204").send().await.ok()?;
+    let rtt_ms = t_rtt.elapsed().as_millis();
+
+    // Measure 10 MB stream throughput through the active VPN tunnel.
+    let t_dl = Instant::now();
+    let resp = client
+        .get("https://speed.cloudflare.com/__down?bytes=10000000")
+        .send()
+        .await
+        .ok()?;
+    let bytes = resp.bytes().await.ok()?;
+    let secs = t_dl.elapsed().as_secs_f64().max(0.05);
+    let mbps = (bytes.len() as f64 * 8.0) / (secs * 1_000_000.0);
+    Some(format!("{mbps:.0} Мбит/с · {rtt_ms} мс"))
 }
 
 async fn probe_exit_ip(http_proxy_url: &str) -> Option<String> {

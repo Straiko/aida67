@@ -1,7 +1,10 @@
 use aida67_core::{
     parse_profile_uri, BypassConfig, EnginePreference, RoutingMode,
 };
-use aida67_engine::{generate_singbox_config, generate_xray_config, AidaEngine, EngineConfig};
+use aida67_engine::{
+    generate_singbox_config, generate_singbox_config_with_api, generate_xray_config, AidaEngine,
+    EngineConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -108,10 +111,22 @@ fn singbox_and_xray_configs_include_reality_and_gosuslugi_bypass() {
     assert!(sb_text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
     assert!(sb_text.contains("xtls-rprx-vision"));
 
-    let sb_tun = generate_singbox_config(&profile, RoutingMode::SmartBypass, &bypass, 10867, 10868, true).unwrap();
+    let sb_tun = generate_singbox_config_with_api(
+        &profile,
+        RoutingMode::SmartBypass,
+        &bypass,
+        10867,
+        10868,
+        true,
+        Some(19090),
+    )
+    .unwrap();
     let sb_tun_text = sb_tun.to_string();
     assert!(sb_tun_text.contains("\"type\":\"tun\""));
     assert!(sb_tun_text.contains("aida67-tun"));
+    assert!(sb_tun_text.contains("\"mtu\":1500"));
+    assert!(sb_tun_text.contains("\"stack\":\"mixed\""));
+    assert!(sb_tun_text.contains("clash_api"));
     assert!(sb_tun_text.contains("hijack-dns"));
 
     // Validate generated configs against the installed sing-box binary when present.

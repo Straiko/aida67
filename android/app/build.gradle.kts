@@ -11,8 +11,8 @@ android {
         applicationId = "io.straiko.aida67"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.1"
+        versionCode = 6
+        versionName = "0.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -47,6 +47,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            keepDebugSymbols += setOf("**/libsingbox.so", "**/libhev-socks5-tunnel.so")
         }
     }
 }

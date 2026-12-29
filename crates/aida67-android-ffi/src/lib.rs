@@ -1,8 +1,11 @@
 //! JNI bridge exposing AIDA67 core logic and proxy engine to Android (`io.straiko.aida67.NativeBridge`).
 
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use aida67_core::{
@@ -17,11 +20,22 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::runtime::Runtime;
 
+type HevMainFromStrFn = unsafe extern "C" fn(*const u8, u32, libc::c_int) -> libc::c_int;
+type HevQuitFn = unsafe extern "C" fn();
+
+struct HevTunnelSession {
+    running: Arc<AtomicBool>,
+    quit_fn: HevQuitFn,
+    join_handle: Option<JoinHandle<()>>,
+}
+
 struct BridgeContext {
     rt: Runtime,
     config_dir: PathBuf,
+    native_lib_dir: PathBuf,
     state: Mutex<AppState>,
     engine: Arc<AidaEngine>,
+    hev_tunnel: Mutex<Option<HevTunnelSession>>,
 }
 
 static CTX: OnceLock<BridgeContext> = OnceLock::new();
@@ -75,25 +89,40 @@ fn persist(context: &BridgeContext, state: &AppState) -> Result<(), String> {
     save_state(&context.config_dir, state).map_err(|e| e.to_string())
 }
 
-/// Initializes the Rust Tokio runtime and loads persisted state from Android `filesDir`.
+/// Initializes the Rust Tokio runtime, configures writable `TMPDIR` and `AIDA67_NATIVE_LIB_DIR`,
+/// and loads persisted state from Android `filesDir`.
 #[no_mangle]
 pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeInit(
     mut env: JNIEnv,
     _class: JClass,
     config_dir: JString,
+    native_lib_dir: JString,
 ) -> jstring {
     let dir_str = match read_jstring(&mut env, &config_dir) {
         Ok(s) => s,
         Err(e) => return to_jstring(&mut env, &err_json(e)),
     };
+    let lib_dir_str = read_jstring(&mut env, &native_lib_dir).unwrap_or_default();
+
+    // Android has no writable /tmp; point TMPDIR to app filesDir so sing-box temp configs succeed.
+    std::env::set_var("TMPDIR", &dir_str);
+    if !lib_dir_str.is_empty() {
+        std::env::set_var("AIDA67_NATIVE_LIB_DIR", &lib_dir_str);
+    }
 
     if let Some(existing) = CTX.get() {
         let state = existing.state.lock().map(|s| s.clone()).unwrap_or_default();
         return to_jstring(&mut env, &ok_json(state));
     }
 
-    let path = PathBuf::from(dir_str);
-    let loaded = load_state(&path).unwrap_or_default();
+    let path = PathBuf::from(&dir_str);
+    let mut loaded = load_state(&path).unwrap_or_default();
+    if loaded.local_socks_port == 10808 && loaded.local_http_port == 10809 {
+        loaded.local_socks_port = aida67_core::models::DEFAULT_SOCKS_PORT;
+        loaded.local_http_port = aida67_core::models::DEFAULT_HTTP_PORT;
+        let _ = save_state(&path, &loaded);
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -106,8 +135,10 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeInit(
     let _ = CTX.set(BridgeContext {
         rt,
         config_dir: path,
+        native_lib_dir: PathBuf::from(lib_dir_str),
         state: Mutex::new(loaded.clone()),
         engine: Arc::new(AidaEngine::new()),
+        hev_tunnel: Mutex::new(None),
     });
 
     to_jstring(&mut env, &ok_json(loaded))
@@ -484,7 +515,72 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeAddCustomDomain
     to_jstring(&mut env, &json)
 }
 
-/// Starts the Rust proxy engine with the Android `VpnService` TUN file descriptor.
+fn stop_hev_tunnel(c: &BridgeContext) {
+    let session_opt = c.hev_tunnel.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut session) = session_opt {
+        if session.running.load(Ordering::Acquire) {
+            unsafe { (session.quit_fn)() };
+        }
+        if let Some(h) = session.join_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn start_hev_tunnel(c: &BridgeContext, tun_fd: i32, socks_port: u16) -> Result<(), String> {
+    let so_path = c.native_lib_dir.join("libhev-socks5-tunnel.so");
+    let c_path = CString::new(so_path.to_string_lossy().as_bytes())
+        .map_err(|_| "Некорректный путь к libhev-socks5-tunnel.so".to_string())?;
+
+    let (main_fn, quit_fn): (HevMainFromStrFn, HevQuitFn) = unsafe {
+        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if handle.is_null() {
+            return Err(format!("Не найден модуль TUN ({})", so_path.display()));
+        }
+        let main_sym = CString::new("hev_socks5_tunnel_main_from_str").unwrap();
+        let quit_sym = CString::new("hev_socks5_tunnel_quit").unwrap();
+        let m_ptr = libc::dlsym(handle, main_sym.as_ptr());
+        let q_ptr = libc::dlsym(handle, quit_sym.as_ptr());
+        if m_ptr.is_null() || q_ptr.is_null() {
+            return Err("Не найдены символы hev_socks5_tunnel".to_string());
+        }
+        (std::mem::transmute(m_ptr), std::mem::transmute(q_ptr))
+    };
+
+    let dup_fd = unsafe { libc::dup(tun_fd) };
+    if dup_fd < 0 {
+        return Err("Не удалось дублировать дескриптор Android TUN".to_string());
+    }
+
+    let yaml = format!(
+        "tunnel:\n  mtu: 1400\n  ipv4: 10.67.0.2\nsocks5:\n  port: {socks_port}\n  address: 127.0.0.1\n  udp: 'udp'\nmisc:\n  task-stack-size: 81920\n  log-level: warn\n"
+    );
+    let running = Arc::new(AtomicBool::new(true));
+    let running_bg = Arc::clone(&running);
+
+    let join_handle = std::thread::Builder::new()
+        .name("aida67-hev-tun".to_string())
+        .spawn(move || {
+            let bytes = yaml.into_bytes();
+            unsafe {
+                let _ = main_fn(bytes.as_ptr(), bytes.len() as u32, dup_fd);
+                let _ = libc::close(dup_fd);
+            }
+            running_bg.store(false, Ordering::Release);
+        })
+        .map_err(|e| format!("Ошибка потока TUN: {e}"))?;
+
+    if let Ok(mut guard) = c.hev_tunnel.lock() {
+        *guard = Some(HevTunnelSession {
+            running,
+            quit_fn,
+            join_handle: Some(join_handle),
+        });
+    }
+    Ok(())
+}
+
+/// Starts the Rust/`sing-box` proxy engine and attaches `hev-socks5-tunnel` to Android `VpnService` TUN fd.
 #[no_mangle]
 pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStartVpn(
     mut env: JNIEnv,
@@ -495,6 +591,10 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStartVpn(
     let id = read_jstring(&mut env, &profile_id).unwrap_or_default();
     let out = (|| {
         let c = ctx()?;
+        // Cleanly tear down any previous engine or tun2socks session before reconnecting.
+        stop_hev_tunnel(c);
+        c.rt.block_on(c.engine.stop());
+
         let (profile, routing_mode, bypass, pref, socks_port, http_port) = {
             let st = c.state.lock().map_err(|_| "state lock poisoned".to_string())?;
             let found = if !id.is_empty() {
@@ -513,7 +613,6 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStartVpn(
             )
         };
 
-        let tun_opt = if tun_fd >= 0 { Some(tun_fd) } else { None };
         let (socks, http, backend) = c
             .rt
             .block_on(c.engine.start(EngineConfig {
@@ -524,10 +623,17 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStartVpn(
                 socks_port,
                 http_port,
                 tun_enabled: false,
-                tun_fd: tun_opt,
+                tun_fd: None,
                 protect_fn: None,
             }))
             .map_err(|e| e.to_string())?;
+
+        if tun_fd >= 0 {
+            if let Err(err) = start_hev_tunnel(c, tun_fd, socks.port()) {
+                c.rt.block_on(c.engine.stop());
+                return Err(err);
+            }
+        }
 
         Ok::<serde_json::Value, String>(json!({
             "backend": backend.label(),
@@ -542,7 +648,7 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStartVpn(
     to_jstring(&mut env, &json)
 }
 
-/// Stops the running proxy engine.
+/// Stops `hev-socks5-tunnel` and the running proxy engine cleanly.
 #[no_mangle]
 pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStopVpn(
     mut env: JNIEnv,
@@ -550,6 +656,7 @@ pub extern "system" fn Java_io_straiko_aida67_NativeBridge_nativeStopVpn(
 ) -> jstring {
     let out = match ctx() {
         Ok(c) => {
+            stop_hev_tunnel(c);
             c.rt.block_on(c.engine.stop());
             ok_json(json!({ "stopped": true }))
         }

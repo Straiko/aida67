@@ -6,106 +6,132 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.ProxyInfo
+import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 /**
- * Foreground Android `VpnService` that creates a TUN interface, excludes AIDA67 itself plus
- * all bypassed Russian/user apps (Gosuslugi, banks, etc.), and passes the TUN fd into Rust.
+ * Foreground Android `VpnService` (Android 8–15 safe) that establishes a TUN interface,
+ * excludes AIDA67 itself plus bypassed Russian/user apps, and launches `sing-box` + `hev-socks5-tunnel`
+ * on a dedicated worker thread so the UI never freezes.
  */
 class AidaVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private val worker = Executors.newSingleThreadExecutor()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopTunnel()
+                isConnecting = false
+                worker.execute { stopTunnel() }
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
                 val profileId = intent?.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
-                startTunnel(profileId)
+                isConnecting = true
+                lastError = null
+                createNotificationChannel()
+                promoteToForeground(buildNotification("Подключение…"))
+                worker.execute { startTunnel(profileId) }
                 return START_STICKY
             }
             else -> return START_NOT_STICKY
         }
     }
 
-    private fun startTunnel(profileId: String) {
-        NativeBridge.nativeInit(filesDir.absolutePath)
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Подключение…"))
-
-        val stateJson = JSONObject(NativeBridge.nativeGetState())
-        val data = stateJson.optJSONObject("data")
-        val bypass = data?.optJSONObject("bypass_config")
-        val httpPort = data?.optInt("local_http_port", 10809) ?: 10809
-        val excludedSet = mutableSetOf<String>()
-        val excludedArr: JSONArray? = bypass?.optJSONArray("excluded_apps")
-        if (excludedArr != null) {
-            for (i in 0 until excludedArr.length()) {
-                val pkg = excludedArr.optString(i)
-                if (pkg.isNotBlank()) excludedSet.add(pkg)
-            }
-        }
-
-        val builder = Builder()
-            .setSession("AIDA67 VPN")
-            .setMtu(1400)
-            .addAddress("10.67.0.2", 30)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-
-        // Always exclude AIDA67 itself so outbound proxy sockets never loop back into the tunnel.
-        runCatching { builder.addDisallowedApplication(packageName) }
-
-        // Exclude Gosuslugi, Russian banks, and every app the user toggled "Без VPN".
-        for (pkg in excludedSet) {
-            if (isInstalled(pkg)) {
-                runCatching { builder.addDisallowedApplication(pkg) }
-            }
-        }
-
-        // Route app HTTP/HTTPS traffic through our local pure-Rust proxy on Android 10+.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpPort))
-        }
-
-        val pfd = builder.establish()
-        if (pfd == null) {
-            updateNotification("Ошибка создания TUN-интерфейса")
-            stopSelf()
-            return
-        }
-
-        vpnInterface?.close()
-        vpnInterface = pfd
-        isRunning = true
-
-        val resJson = JSONObject(NativeBridge.nativeStartVpn(pfd.fd, profileId))
-        if (resJson.optBoolean("ok", false)) {
-            val info = resJson.optJSONObject("data")
-            val backend = info?.optString("backend", "pure-rust") ?: "pure-rust"
-            updateNotification("Подключено ($backend) • Обход РФ: ${excludedSet.size}")
+    private fun promoteToForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
         } else {
-            val err = resJson.optString("error", "Не удалось запустить движок")
-            updateNotification(err)
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startTunnel(profileId: String) {
+        try {
+            NativeBridge.nativeInit(filesDir.absolutePath, applicationInfo.nativeLibraryDir)
+
+            val stateJson = JSONObject(NativeBridge.nativeGetState())
+            val data = stateJson.optJSONObject("data")
+            val bypass = data?.optJSONObject("bypass_config")
+            val excludedSet = mutableSetOf<String>()
+            val excludedArr: JSONArray? = bypass?.optJSONArray("excluded_apps")
+            if (excludedArr != null) {
+                for (i in 0 until excludedArr.length()) {
+                    val pkg = excludedArr.optString(i)
+                    if (pkg.isNotBlank()) excludedSet.add(pkg)
+                }
+            }
+
+            val builder = Builder()
+                .setSession("AIDA67 VPN")
+                .setMtu(1400)
+                .addAddress("10.67.0.2", 30)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer("1.1.1.1")
+
+            // Exclude AIDA67 (and its child libsingbox.so sockets) so outbound traffic exits directly.
+            runCatching { builder.addDisallowedApplication(packageName) }
+
+            // Exclude Gosuslugi, Russian banks, and user-toggled apps at the Android OS kernel level.
+            for (pkg in excludedSet) {
+                if (isInstalled(pkg)) {
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            }
+
+            val pfd = builder.establish()
+            if (pfd == null) {
+                lastError = "Android не выдал TUN-интерфейс (проверьте разрешение VPN)"
+                isConnecting = false
+                isRunning = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
+
+            val oldPfd = vpnInterface
+            vpnInterface = pfd
+
+            val resJson = JSONObject(NativeBridge.nativeStartVpn(pfd.fd, profileId))
+            runCatching { oldPfd?.close() }
+
+            if (resJson.optBoolean("ok", false)) {
+                val info = resJson.optJSONObject("data")
+                val backend = info?.optString("backend", "sing-box") ?: "sing-box"
+                isRunning = true
+                isConnecting = false
+                updateNotification("Подключено ($backend) · Обход РФ активен")
+            } else {
+                val err = resJson.optString("error", "Не удалось запустить движок VPN")
+                lastError = err
+                isConnecting = false
+                stopTunnel()
+            }
+        } catch (t: Throwable) {
+            lastError = t.message ?: "Ошибка запуска VPN"
+            isConnecting = false
             stopTunnel()
         }
     }
 
     private fun stopTunnel() {
+        isConnecting = false
         isRunning = false
         runCatching { NativeBridge.nativeStopVpn() }
         runCatching { vpnInterface?.close() }
         vpnInterface = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
@@ -160,10 +186,13 @@ class AidaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        isConnecting = false
         isRunning = false
-        runCatching { NativeBridge.nativeStopVpn() }
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
+        worker.execute {
+            runCatching { NativeBridge.nativeStopVpn() }
+            runCatching { vpnInterface?.close() }
+            vpnInterface = null
+        }
         super.onDestroy()
     }
 
@@ -176,5 +205,17 @@ class AidaVpnService : VpnService() {
 
         @Volatile
         var isRunning: Boolean = false
+
+        @Volatile
+        var isConnecting: Boolean = false
+
+        @Volatile
+        private var lastError: String? = null
+
+        fun consumeLastError(): String? {
+            val e = lastError
+            lastError = null
+            return e
+        }
     }
 }

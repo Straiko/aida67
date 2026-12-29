@@ -18,6 +18,16 @@ mkdir -p "$JNI_DIR"
 cp "$ROOT/target/aarch64-linux-android/release/libaida67_android.so" "$JNI_DIR/libaida67_android.so"
 file "$JNI_DIR/libaida67_android.so"
 
+if [ ! -f "$JNI_DIR/libsingbox.so" ]; then
+  echo "==> Downloading official sing-box 1.14.12 Android arm64 core..."
+  TMP_SB="$(mktemp -d)"
+  gh release download v1.14.12 -R SagerNet/sing-box -p 'sing-box-1.14.12-android-arm64.tar.gz' -D "$TMP_SB"
+  tar -xzf "$TMP_SB/sing-box-1.14.12-android-arm64.tar.gz" -C "$TMP_SB"
+  cp "$TMP_SB/sing-box-1.14.12-android-arm64/sing-box" "$JNI_DIR/libsingbox.so"
+  chmod 755 "$JNI_DIR/libsingbox.so"
+  rm -rf "$TMP_SB"
+fi
+
 echo "==> Building signed Android APK (Gradle 8.9 + JDK 17)..."
 (cd "$ROOT/android" && ./gradlew --no-daemon assembleRelease)
 

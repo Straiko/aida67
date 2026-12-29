@@ -31,9 +31,25 @@ impl ExternalBackendKind {
     }
 }
 
-/// Locates `sing-box` or `xray` in `~/.local/share/aida67/bin/` or system `PATH`.
+/// Locates `sing-box` or `xray` in Android `nativeLibraryDir` (`AIDA67_NATIVE_LIB_DIR`),
+/// `~/.local/share/aida67/bin/`, or system `PATH`.
 pub fn find_external_binary(kind: ExternalBackendKind) -> Option<PathBuf> {
     let bin = kind.binary_name();
+    if let Ok(lib_dir) = std::env::var("AIDA67_NATIVE_LIB_DIR") {
+        let dir = PathBuf::from(lib_dir);
+        let so_name = match kind {
+            ExternalBackendKind::SingBox => "libsingbox.so",
+            ExternalBackendKind::Xray => "libxray.so",
+        };
+        let so_candidate = dir.join(so_name);
+        if so_candidate.is_file() {
+            return Some(so_candidate);
+        }
+        let plain_candidate = dir.join(bin);
+        if plain_candidate.is_file() {
+            return Some(plain_candidate);
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let local_candidate = PathBuf::from(home).join(".local/share/aida67/bin").join(bin);
         if local_candidate.is_file() {
@@ -198,6 +214,27 @@ pub fn generate_singbox_config(
     http_port: u16,
     tun_enabled: bool,
 ) -> Result<Value, EngineError> {
+    generate_singbox_config_with_api(
+        profile,
+        routing_mode,
+        bypass,
+        socks_port,
+        http_port,
+        tun_enabled,
+        None,
+    )
+}
+
+/// Generates a `sing-box` 1.12+ JSON configuration with optional local Clash API controller for live telemetry & instant URL-test probing.
+pub fn generate_singbox_config_with_api(
+    profile: &ServerProfile,
+    routing_mode: RoutingMode,
+    bypass: &BypassConfig,
+    socks_port: u16,
+    http_port: u16,
+    tun_enabled: bool,
+    clash_api_port: Option<u16>,
+) -> Result<Value, EngineError> {
     let mut outbounds: Vec<Value> = Vec::new();
     if profile.balancer_nodes.is_empty() {
         outbounds.push(build_singbox_outbound(profile, "proxy")?);
@@ -211,12 +248,17 @@ pub fn generate_singbox_config(
             outbounds.push(build_singbox_outbound(node, &tag)?);
             tags.push(tag);
         }
+        // Fast 30s health interval + interrupt_exist_connections ensures stalled sockets on
+        // DPI-throttled nodes reset immediately instead of hanging up to 3 minutes.
         outbounds.push(json!({
             "type": "urltest",
             "tag": "proxy",
             "outbounds": tags,
             "url": "https://www.gstatic.com/generate_204",
-            "interval": "3m"
+            "interval": "30s",
+            "tolerance": 35,
+            "idle_timeout": "30m",
+            "interrupt_exist_connections": true
         }));
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
@@ -236,19 +278,24 @@ pub fn generate_singbox_config(
         }),
     ];
     if tun_enabled {
+        // Use standard 1500 MTU to prevent oversized UDP/QUIC datagram drops over VLESS-TCP,
+        // and `mixed` stack (native Linux kernel TCP for throughput + gVisor UDP for NAT stability).
         inbounds.push(json!({
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "aida67-tun",
             "address": ["172.20.0.1/30"],
+            "mtu": 1500,
             "auto_route": true,
             "strict_route": true,
-            "stack": "system"
+            "stack": "mixed"
         }));
     }
 
     let mut rules: Vec<Value> = vec![json!({ "action": "sniff" })];
-    if tun_enabled {
+    // On Android, hev-socks5-tunnel forwards UDP/TCP port 53 into sing-box's mixed inbound,
+    // so hijacking DNS routes RU bypass domains via Yandex DNS and everything else via DoH.
+    if tun_enabled || cfg!(target_os = "android") {
         rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
     }
     rules.push(json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }));
@@ -262,6 +309,8 @@ pub fn generate_singbox_config(
     if matches!(routing_mode, RoutingMode::Direct) {
         rules.push(json!({ "action": "route", "outbound": "direct" }));
     } else {
+        // Android per-app exclusion is enforced natively via VpnService.Builder.addDisallowedApplication.
+        #[cfg(not(target_os = "android"))]
         if !bypass.excluded_linux_apps.is_empty() {
             let procs: Vec<&str> = bypass.excluded_linux_apps.iter().map(String::as_str).collect();
             rules.push(json!({ "process_name": procs, "action": "route", "outbound": "direct" }));
@@ -290,16 +339,21 @@ pub fn generate_singbox_config(
         "proxy"
     };
 
-    // Pin to the physical NIC when another virtual/VPN route exists so outbound sockets never loop.
+    // Pin to the physical NIC on Linux desktop so outbound sockets never loop;
+    // on Android 11+, SELinux restricts NETLINK_ROUTE and VpnService excludes our app UID directly.
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut route_obj = json!({
         "rules": rules,
         "final": final_outbound,
         "default_domain_resolver": "local"
     });
-    if let Some(phys_iface) = detect_physical_default_interface() {
-        route_obj["default_interface"] = json!(phys_iface);
-    } else {
-        route_obj["auto_detect_interface"] = json!(true);
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(phys_iface) = detect_physical_default_interface() {
+            route_obj["default_interface"] = json!(phys_iface);
+        } else {
+            route_obj["auto_detect_interface"] = json!(true);
+        }
     }
 
     // DNS configuration (sing-box 1.12+ typed DNS servers) so TUN & domain resolution never leak or hang.
@@ -334,13 +388,21 @@ pub fn generate_singbox_config(
         "strategy": "prefer_ipv4"
     });
 
-    Ok(json!({
+    let mut root = json!({
         "log": { "level": "warn", "timestamp": true },
         "dns": dns_obj,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route_obj
-    }))
+    });
+    if let Some(ctrl_port) = clash_api_port {
+        root["experimental"] = json!({
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{ctrl_port}")
+            }
+        });
+    }
+    Ok(root)
 }
 
 fn build_singbox_outbound(profile: &ServerProfile, tag: &str) -> Result<Value, EngineError> {

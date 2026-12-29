@@ -51,7 +51,7 @@ fi
 
 "$BIN_DIR/aida67-cli" install-desktop --bin-dir "$BIN_DIR"
 
-echo "AIDA67 v0.2.0 установлен!"
+echo "AIDA67 v0.3.1 установлен!"
 echo "  GUI: $BIN_DIR/aida67-gui"
 echo "  CLI: $BIN_DIR/aida67-cli"
 echo "  Ядро sing-box: $CORE_DIR/sing-box"

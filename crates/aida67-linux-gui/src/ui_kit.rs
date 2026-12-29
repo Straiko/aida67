@@ -319,48 +319,163 @@ pub fn toggle_switch(ui: &mut Ui, value: &mut bool) -> Response {
     response
 }
 
-/// Comet-inspired orbital monochrome power button sized cleanly for the control column.
+/// Draws a crisp monochrome rotating mini-spinner at `center` for inline row ping loading states.
+pub fn draw_ping_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f32, phase: f32) {
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 38)),
+    );
+    let start = time * 4.6 + phase;
+    draw_arc(
+        painter,
+        center,
+        radius,
+        start,
+        start + PI * 0.85,
+        14,
+        Stroke::new(1.55_f32, TEXT_PRIMARY),
+    );
+}
+
+/// Helper computing a point on a tilted ellipse around `center`.
+fn ellipse_point(center: Pos2, rx: f32, ry: f32, rot: f32, angle: f32) -> Pos2 {
+    let x = angle.cos() * rx;
+    let y = angle.sin() * ry;
+    let (sr, cr) = rot.sin_cos();
+    Pos2::new(center.x + x * cr - y * sr, center.y + x * sr + y * cr)
+}
+
+/// Draws a graduated-opacity Comet trail + bright head particle orbiting along an ellipse.
+fn draw_orbit_comet(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    rot: f32,
+    head_angle: f32,
+    direction: f32,
+    max_alpha: u8,
+) {
+    let tail_segments = 16usize;
+    let tail_span = 0.95_f32;
+    for i in 0..tail_segments {
+        let t0 = i as f32 / tail_segments as f32;
+        let t1 = (i + 1) as f32 / tail_segments as f32;
+        let a0 = head_angle - direction * tail_span * (1.0 - t0);
+        let a1 = head_angle - direction * tail_span * (1.0 - t1);
+        let p0 = ellipse_point(center, rx, ry, rot, a0);
+        let p1 = ellipse_point(center, rx, ry, rot, a1);
+        let alpha = ((t1 * t1) * f32::from(max_alpha)) as u8;
+        let width = 0.8_f32 + t1 * 1.1_f32;
+        painter.line_segment(
+            [p0, p1],
+            Stroke::new(width, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, alpha)),
+        );
+    }
+    let head = ellipse_point(center, rx, ry, rot, head_angle);
+    painter.circle_filled(
+        head,
+        3.6_f32,
+        Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, max_alpha / 4),
+    );
+    painter.circle_filled(
+        head,
+        1.9_f32,
+        Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, max_alpha),
+    );
+}
+
+/// Comet-inspired animated orbital monochrome power button sized cleanly inside the control column.
 pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response {
-    let stage = Vec2::new(330.0, 186.0);
+    let stage = Vec2::new(344.0, 194.0);
     let (stage_rect, _) = ui.allocate_exact_size(stage, Sense::hover());
     let center = stage_rect.center();
     let p = ui.painter();
+    let t = ui.input(|i| i.time) as f32;
 
-    // Subtle thin parabolic orbital arcs (signature Comet presentation motif).
+    let speed = if busy {
+        2.35_f32
+    } else if connected {
+        1.05_f32
+    } else {
+        0.52_f32
+    };
+
+    // Orbit A: gently precessing tilted ellipse (bounded strictly within 344x194 so edges never clip)
+    // with a continuous 360-degree orbiting Comet streak.
+    let rot_a = -0.21_f32 + 0.13_f32 * (t * 0.48 * speed).sin();
+    let rx_a = 144.0_f32;
+    let ry_a = 50.0_f32;
     let orbit_a: Vec<Pos2> = (0..=64)
-        .map(|i| {
-            let t = i as f32 / 64.0 * TAU;
-            let x = t.cos() * 156.0;
-            let y = t.sin() * 54.0;
-            let rot = -0.22_f32;
-            Pos2::new(center.x + x * rot.cos() - y * rot.sin(), center.y + x * rot.sin() + y * rot.cos())
-        })
+        .map(|i| ellipse_point(center, rx_a, ry_a, rot_a, i as f32 / 64.0 * TAU))
         .collect();
-    p.add(egui::Shape::closed_line(orbit_a, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 24))));
+    let base_alpha_a = if connected { 36 } else { 24 };
+    p.add(egui::Shape::closed_line(
+        orbit_a,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, base_alpha_a)),
+    ));
+    draw_orbit_comet(
+        p,
+        center,
+        rx_a,
+        ry_a,
+        rot_a,
+        t * 0.95 * speed,
+        1.0,
+        if connected || busy { 215 } else { 145 },
+    );
 
+    // Orbit B: counter-precessing ellipse with counter-rotating Comet streak.
+    let rot_b = 0.31_f32 - 0.13_f32 * (t * 0.39 * speed).cos();
+    let rx_b = 116.0_f32;
+    let ry_b = 68.0_f32;
     let orbit_b: Vec<Pos2> = (0..=64)
-        .map(|i| {
-            let t = i as f32 / 64.0 * TAU;
-            let x = t.cos() * 124.0;
-            let y = t.sin() * 78.0;
-            let rot = 0.34_f32;
-            Pos2::new(center.x + x * rot.cos() - y * rot.sin(), center.y + x * rot.sin() + y * rot.cos())
-        })
+        .map(|i| ellipse_point(center, rx_b, ry_b, rot_b, i as f32 / 64.0 * TAU))
         .collect();
-    p.add(egui::Shape::closed_line(orbit_b, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 14))));
+    let base_alpha_b = if connected { 26 } else { 16 };
+    p.add(egui::Shape::closed_line(
+        orbit_b,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, base_alpha_b)),
+    ));
+    draw_orbit_comet(
+        p,
+        center,
+        rx_b,
+        ry_b,
+        rot_b,
+        -t * 0.72 * speed + 2.1,
+        -1.0,
+        if connected || busy { 175 } else { 110 },
+    );
 
-    // Clickable circular button (144px diameter).
-    let btn_rect = Rect::from_center_size(center, Vec2::splat(144.0));
+    // Inner full-360 rotating segmented orbital ring hugging the power button.
+    let ring_r = 77.5_f32;
+    let ring_rot = t * 0.65 * speed;
+    let ring_alpha = if connected { 110 } else if busy { 160 } else { 52 };
+    for k in 0..3 {
+        let base = ring_rot + (k as f32) * (TAU / 3.0);
+        draw_arc(
+            p,
+            center,
+            ring_r,
+            base,
+            base + PI * 0.42,
+            18,
+            Stroke::new(1.15_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, ring_alpha)),
+        );
+    }
+
+    // Clickable circular button (140px diameter).
+    let btn_rect = Rect::from_center_size(center, Vec2::splat(140.0));
     let response = ui.interact(btn_rect, ui.id().with("comet_power"), Sense::click());
     let hovered = !busy && response.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let radius = 68.0;
+    let radius = 66.0;
     if connected {
-        // High-contrast inverted white disk when connected.
-        p.circle_stroke(center, 76.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 90)));
         p.circle_filled(center, radius, INVERT_BG);
     } else {
         let fill = if hovered { BG_ELEVATED } else { BG_SURFACE };
@@ -370,14 +485,21 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
     }
 
     if busy {
-        let t = ui.input(|i| i.time) as f32;
-        draw_arc(p, center, 76.0, t * 3.0, t * 3.0 + PI * 0.65, 32, Stroke::new(1.6_f32, TEXT_PRIMARY));
+        draw_arc(
+            p,
+            center,
+            73.5,
+            t * 3.4,
+            t * 3.4 + PI * 0.72,
+            28,
+            Stroke::new(1.8_f32, TEXT_PRIMARY),
+        );
     }
 
     let fg = if connected { INVERT_FG } else { TEXT_PRIMARY };
     let gc = Pos2::new(center.x, center.y - 10.0);
-    draw_arc(p, gc, 16.0, -PI * 0.28, PI * 1.28, 28, Stroke::new(2.3_f32, fg));
-    p.line_segment([Pos2::new(gc.x, gc.y - 19.0), Pos2::new(gc.x, gc.y - 3.0)], Stroke::new(2.3_f32, fg));
+    draw_arc(p, gc, 15.5, -PI * 0.28, PI * 1.28, 28, Stroke::new(2.3_f32, fg));
+    p.line_segment([Pos2::new(gc.x, gc.y - 18.5), Pos2::new(gc.x, gc.y - 3.0)], Stroke::new(2.3_f32, fg));
 
     let label = if busy {
         "Подключение…"
@@ -387,7 +509,7 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool) -> Response 
         "Подключить"
     };
     p.text(
-        Pos2::new(center.x, center.y + 24.0),
+        Pos2::new(center.x, center.y + 23.5),
         Align2::CENTER_CENTER,
         label,
         FontId::new(12.0, FontFamily::Name(FAMILY_SEMI.into())),

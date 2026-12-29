@@ -1,12 +1,14 @@
 package io.straiko.aida67
 
+import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
 /**
- * Quick Settings tile allowing one-tap toggle of AIDA67 from the Android shade.
+ * Quick Settings tile allowing one-tap toggle of AIDA67 from the Android shade (Android 8–15 safe).
  */
 class AidaTileService : TileService() {
 
@@ -17,7 +19,7 @@ class AidaTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (AidaVpnService.isRunning) {
+        if (AidaVpnService.isRunning || AidaVpnService.isConnecting) {
             val stop = Intent(this, AidaVpnService::class.java).apply {
                 action = AidaVpnService.ACTION_STOP
             }
@@ -28,7 +30,18 @@ class AidaTileService : TileService() {
                 val open = Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                startActivityAndCollapse(open)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val pi = PendingIntent.getActivity(
+                        this,
+                        0,
+                        open,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    startActivityAndCollapse(pi)
+                } else {
+                    @Suppress("DEPRECATION")
+                    startActivityAndCollapse(open)
+                }
             } else {
                 val start = Intent(this, AidaVpnService::class.java).apply {
                     action = AidaVpnService.ACTION_START
@@ -41,7 +54,8 @@ class AidaTileService : TileService() {
 
     private fun refreshTile() {
         val tile = qsTile ?: return
-        tile.state = if (AidaVpnService.isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val active = AidaVpnService.isRunning || AidaVpnService.isConnecting
+        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = if (AidaVpnService.isRunning) "AIDA67 ON" else "AIDA67"
         tile.updateTile()
     }

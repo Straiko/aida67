@@ -2,17 +2,19 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use aida67_core::{BypassConfig, EnginePreference, RoutingMode, ServerProfile};
+use aida67_core::{ping_single_tcp, BypassConfig, EnginePreference, RoutingMode, ServerProfile};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::EngineError;
 use crate::external::{
-    find_external_binary, generate_singbox_config, generate_xray_config, spawn_external,
+    find_external_binary, generate_singbox_config_with_api, generate_xray_config, spawn_external,
     ExternalBackendKind,
 };
 use crate::inbound::tun_bridge::{self, ProtectSocketFn};
@@ -68,18 +70,63 @@ pub struct EngineConfig {
 }
 
 /// Returns `preferred` if bindable on `127.0.0.1`, otherwise picks a free ephemeral port.
-fn resolve_free_port(preferred: u16, exclude: Option<u16>) -> Result<u16, EngineError> {
-    if preferred != 0 && exclude != Some(preferred) {
+fn resolve_free_port(preferred: u16, exclude: &[u16]) -> Result<u16, EngineError> {
+    if preferred != 0 && !exclude.contains(&preferred) {
         if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred)) {
             let port = listener.local_addr()?.port();
             drop(listener);
             return Ok(port);
         }
     }
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+    for _ in 0..8 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        if !exclude.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err(EngineError::External("Не удалось выделить свободный локальный порт".to_string()))
+}
+
+/// Pre-ranks multi-node balancer locations via a fast concurrent TCP race (350ms cap) so `node-0`
+/// is always a responsive server on cold start before `sing-box` completes its HTTP 204 probe.
+async fn pre_rank_balancer_nodes(profile: &ServerProfile) -> ServerProfile {
+    if profile.balancer_nodes.is_empty() {
+        return profile.clone();
+    }
+    let mut all_nodes = Vec::with_capacity(profile.balancer_nodes.len() + 1);
+    all_nodes.push(profile.clone());
+    all_nodes.extend(profile.balancer_nodes.iter().cloned());
+    all_nodes[0].balancer_nodes.clear();
+
+    let mut set = JoinSet::new();
+    for (idx, node) in all_nodes.iter().enumerate() {
+        let host = node.host.clone();
+        let port = node.port;
+        set.spawn(async move {
+            let rtt = ping_single_tcp(&host, port, Duration::from_millis(350)).await;
+            (idx, rtt)
+        });
+    }
+
+    let mut scores = vec![None; all_nodes.len()];
+    while let Some(Ok((idx, rtt))) = set.join_next().await {
+        scores[idx] = rtt;
+    }
+
+    let mut indexed: Vec<(usize, ServerProfile)> = all_nodes.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(idx, _)| scores[*idx].unwrap_or(u32::MAX));
+
+    let mut ordered: Vec<ServerProfile> = indexed.into_iter().map(|(_, p)| p).collect();
+    let mut primary = ordered.remove(0);
+    primary.name.clone_from(&profile.name);
+    primary.subtitle.clone_from(&profile.subtitle);
+    primary.country_code.clone_from(&profile.country_code);
+    primary.id.clone_from(&profile.id);
+    primary.subscription_id.clone_from(&profile.subscription_id);
+    primary.balancer_nodes = ordered;
+    primary
 }
 
 struct RunningState {
@@ -204,8 +251,8 @@ impl AidaEngine {
         let mut tasks = Vec::new();
         let (socks_addr, http_addr) = match backend {
             ActiveBackend::NativeRust => {
-                let socks_port = resolve_free_port(cfg.socks_port, None)?;
-                let http_port = resolve_free_port(cfg.http_port, Some(socks_port))?;
+                let socks_port = resolve_free_port(cfg.socks_port, &[])?;
+                let http_port = resolve_free_port(cfg.http_port, &[socks_port])?;
                 let socks_listener =
                     TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], socks_port))).await?;
                 let http_listener =
@@ -249,8 +296,13 @@ impl AidaEngine {
                     EngineError::External(format!("{} binary disappeared", kind.binary_name()))
                 })?;
 
-                let socks_port = resolve_free_port(cfg.socks_port, None)?;
-                let http_port = resolve_free_port(cfg.http_port, Some(socks_port))?;
+                let socks_port = resolve_free_port(cfg.socks_port, &[])?;
+                let http_port = resolve_free_port(cfg.http_port, &[socks_port])?;
+                let ctrl_port = if kind == ExternalBackendKind::SingBox {
+                    Some(resolve_free_port(0, &[socks_port, http_port])?)
+                } else {
+                    None
+                };
                 if socks_port != cfg.socks_port || http_port != cfg.http_port {
                     self.telemetry.warn(format!(
                         "Порты {}/{} заняты другим приложением — выбраны свободные {}/{}",
@@ -258,17 +310,35 @@ impl AidaEngine {
                     ));
                 }
 
+                let ranked_profile = if kind == ExternalBackendKind::SingBox {
+                    pre_rank_balancer_nodes(&cfg.profile).await
+                } else {
+                    cfg.profile.clone()
+                };
+
+                let mut node_hosts: Vec<(String, String)> = Vec::new();
+                if ranked_profile.balancer_nodes.is_empty() {
+                    node_hosts.push(("proxy".to_string(), ranked_profile.host.clone()));
+                } else {
+                    node_hosts.push(("node-0".to_string(), ranked_profile.host.clone()));
+                    for (idx, n) in ranked_profile.balancer_nodes.iter().enumerate() {
+                        node_hosts.push((format!("node-{}", idx + 1), n.host.clone()));
+                    }
+                }
+                let has_balancer = !ranked_profile.balancer_nodes.is_empty();
+
                 let config_json = match kind {
-                    ExternalBackendKind::SingBox => generate_singbox_config(
-                        &cfg.profile,
+                    ExternalBackendKind::SingBox => generate_singbox_config_with_api(
+                        &ranked_profile,
                         cfg.routing_mode,
                         &cfg.bypass,
                         socks_port,
                         http_port,
                         cfg.tun_enabled,
+                        ctrl_port,
                     )?,
                     ExternalBackendKind::Xray => generate_xray_config(
-                        &cfg.profile,
+                        &ranked_profile,
                         cfg.routing_mode,
                         &cfg.bypass,
                         socks_port,
@@ -276,25 +346,62 @@ impl AidaEngine {
                     )?,
                 };
 
-                let (exit_tx, mut exit_rx) = oneshot::channel::<Result<(), String>>();
+                let (first_exit_tx, mut exit_rx) = oneshot::channel::<Result<(), String>>();
                 let ext_cancel = cancel.clone();
                 let ext_tel = self.telemetry.clone();
                 let handle = tokio::spawn(async move {
-                    let res =
-                        spawn_external(kind, &binary, &config_json, ext_tel.clone(), ext_cancel.clone())
-                            .await;
-                    match res {
-                        Ok(()) => {
-                            let _ = exit_tx.send(Ok(()));
+                    // Auto-heal supervisor: if sing-box crashes mid-session (e.g. Wi-Fi roam / suspend),
+                    // respawn up to 3 consecutive times before giving up.
+                    let mut first_tx = Some(first_exit_tx);
+                    let mut consecutive_crashes = 0u8;
+                    loop {
+                        let started_at = Instant::now();
+                        let res = spawn_external(
+                            kind,
+                            &binary,
+                            &config_json,
+                            ext_tel.clone(),
+                            ext_cancel.clone(),
+                        )
+                        .await;
+
+                        if let Some(tx) = first_tx.take() {
+                            match &res {
+                                Ok(()) => {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(Err(err.to_string()));
+                                }
+                            }
                         }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            let _ = exit_tx.send(Err(msg));
+
+                        if ext_cancel.is_cancelled() {
+                            break;
                         }
-                    }
-                    // If external core crashed unexpectedly while running, reflect stopped state in telemetry.
-                    if !ext_cancel.is_cancelled() {
-                        ext_tel.mark_stopped();
+
+                        // Do not auto-loop if it died during initial startup (< 2s).
+                        if started_at.elapsed() < Duration::from_secs(2) {
+                            ext_tel.mark_stopped();
+                            break;
+                        }
+
+                        if started_at.elapsed() >= Duration::from_secs(30) {
+                            consecutive_crashes = 0;
+                        }
+                        consecutive_crashes += 1;
+                        if consecutive_crashes > 3 {
+                            ext_tel.error("Превышен лимит автоперезапусков ядра — соединение остановлено");
+                            ext_tel.mark_stopped();
+                            break;
+                        }
+                        ext_tel.warn(format!(
+                            "Автовосстановление туннеля (попытка {consecutive_crashes}/3)…"
+                        ));
+                        tokio::select! {
+                            _ = ext_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                        }
                     }
                 });
                 tasks.push(handle);
@@ -354,6 +461,21 @@ impl AidaEngine {
                     )));
                 }
 
+                if let Some(api_port) = ctrl_port {
+                    let mon_tel = self.telemetry.clone();
+                    let mon_cancel = cancel.clone();
+                    tasks.push(tokio::spawn(async move {
+                        run_singbox_clash_monitor(
+                            api_port,
+                            has_balancer,
+                            node_hosts,
+                            mon_tel,
+                            mon_cancel,
+                        )
+                        .await;
+                    }));
+                }
+
                 (s_addr, h_addr)
             }
             ActiveBackend::Stopped => unreachable!("resolve_backend never returns Stopped"),
@@ -409,5 +531,126 @@ impl AidaEngine {
         guard
             .as_ref()
             .map(|s| (s.socks_addr, s.http_addr, s.backend))
+    }
+}
+
+/// Performs a lightweight localhost HTTP/1.1 GET against `sing-box`'s Clash controller and parses JSON body.
+async fn clash_api_get_json(port: u16, path: &str) -> Option<Value> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    tokio::time::timeout(Duration::from_secs(4), stream.read_to_end(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    serde_json::from_str(&body[start..=end]).ok()
+}
+
+/// Streams real-time byte counters (`/traffic`) and triggers immediate end-to-end HTTP 204 health selection.
+async fn run_singbox_clash_monitor(
+    port: u16,
+    has_balancer: bool,
+    node_hosts: Vec<(String, String)>,
+    telemetry: Telemetry,
+    cancel: CancellationToken,
+) {
+    // 1. Trigger immediate real HTTP 204 probe at startup so DPI-frozen nodes are bypassed at second 0.
+    let tel_probe = telemetry.clone();
+    let hosts_map = node_hosts.clone();
+    let probe_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let delay_path = if has_balancer {
+            "/group/proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=2500"
+        } else {
+            "/proxies/proxy/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=2500"
+        };
+        let _ = clash_api_get_json(port, delay_path).await;
+
+        loop {
+            if let Some(info) = clash_api_get_json(port, "/proxies/proxy").await {
+                let selected_tag = info
+                    .get("now")
+                    .and_then(Value::as_str)
+                    .unwrap_or("proxy");
+                let host_label = hosts_map
+                    .iter()
+                    .find(|(t, _)| t == selected_tag)
+                    .map(|(_, h)| h.clone());
+
+                // Look up latest measured HTTP 204 delay for the active node.
+                let detail = if selected_tag != "proxy" {
+                    clash_api_get_json(port, &format!("/proxies/{selected_tag}")).await
+                } else {
+                    Some(info)
+                };
+                let rtt = detail
+                    .as_ref()
+                    .and_then(|d| d.get("history"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|h| h.get("delay"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v > 0);
+
+                tel_probe.set_route_health(host_label, rtt);
+            }
+
+            tokio::select! {
+                _ = probe_cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        }
+    });
+
+    // 2. Stream 1-second byte deltas from `/traffic` so UI speed & session traffic counters work for TUN & Proxy.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Ok(Ok(mut stream)) =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await
+        {
+            let req = format!("GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            if stream.write_all(req.as_bytes()).await.is_ok() {
+                let mut lines = BufReader::new(stream).lines();
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        line_res = lines.next_line() => {
+                            let Ok(Some(line)) = line_res else { break; };
+                            let trimmed = line.trim();
+                            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                    let up = val.get("up").and_then(Value::as_u64).unwrap_or(0);
+                                    let down = val.get("down").and_then(Value::as_u64).unwrap_or(0);
+                                    if down > 0 {
+                                        telemetry.add_rx(down);
+                                    }
+                                    if up > 0 {
+                                        telemetry.add_tx(up);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 }

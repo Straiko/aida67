@@ -8,7 +8,7 @@ object NativeBridge {
         System.loadLibrary("aida67_android")
     }
 
-    external fun nativeInit(configDir: String): String
+    external fun nativeInit(configDir: String, nativeLibDir: String): String
     external fun nativeGetState(): String
     external fun nativeImport(input: String): String
     external fun nativeRefreshSubscription(subId: String): String

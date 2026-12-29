@@ -1,5 +1,6 @@
 package io.straiko.aida67
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +10,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
@@ -19,6 +21,7 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -55,11 +58,14 @@ class MainActivity : AppCompatActivity() {
     private var appSearchQuery: String = ""
     private var serverSearchQuery: String = ""
     private var showImportDrawer: Boolean = false
+    private var isPinging: Boolean = false
+    private var pingCooldownLeftSec: Int = 0
 
     private lateinit var headerHost: LinearLayout
     private lateinit var contentHost: LinearLayout
     private var powerDial: PowerDialView? = null
     private var statusBadge: TextView? = null
+    private var pingBtnRef: MaterialButton? = null
     private var speedLabel: TextView? = null
     private var trafficLabel: TextView? = null
     private var uptimeLabel: TextView? = null
@@ -80,9 +86,17 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val initRes = JSONObject(NativeBridge.nativeInit(filesDir.absolutePath))
+        val initRes = JSONObject(
+            NativeBridge.nativeInit(filesDir.absolutePath, applicationInfo.nativeLibraryDir)
+        )
         appState = initRes.optJSONObject("data") ?: JSONObject()
         showImportDrawer = (appState.optJSONArray("profiles")?.length() ?: 0) == 0
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 6701)
+            }
+        }
 
         buildRootLayout()
         renderScreen(Screen.HOME)
@@ -249,6 +263,11 @@ class MainActivity : AppCompatActivity() {
 
         powerDial = PowerDialView(this).apply {
             connected = AidaVpnService.isRunning
+            busy = AidaVpnService.isConnecting
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             setOnClickListener { toggleVpn() }
         }
         heroCard.addView(powerDial)
@@ -402,17 +421,19 @@ class MainActivity : AppCompatActivity() {
             })
         }
         if (profiles.length() > 0) {
-            subHeader.addView(smallActionBtn("Пинг") {
-                lifecycleScope.launch {
-                    val res = withContext(Dispatchers.IO) { JSONObject(NativeBridge.nativePingAll()) }
-                    if (res.optBoolean("ok", false)) {
-                        val d = res.optJSONObject("data")
-                        appState = d?.optJSONObject("state") ?: appState
-                        toast("Доступно локаций: ${d?.optInt("reachable", 0)}")
-                        renderScreen(Screen.HOME)
-                    }
-                }
-            })
+            val label = when {
+                isPinging -> "Пинг…"
+                pingCooldownLeftSec > 0 -> "Пинг (${pingCooldownLeftSec}с)"
+                else -> "Пинг"
+            }
+            val pBtn = smallActionBtn(label) {
+                triggerPingWithCooldown()
+            }.apply {
+                isEnabled = !isPinging && pingCooldownLeftSec == 0
+                alpha = if (isEnabled) 1f else 0.55f
+            }
+            pingBtnRef = pBtn
+            subHeader.addView(pBtn)
         }
         col.addView(subHeader)
 
@@ -582,13 +603,33 @@ class MainActivity : AppCompatActivity() {
             })
             row.addView(infoCol)
 
-            val ping = if (p.has("last_ping_ms") && !p.isNull("last_ping_ms")) "${p.optInt("last_ping_ms")} ms" else "—"
-            row.addView(TextView(this).apply {
-                text = if (isActive) "$ping  ●" else ping
-                textSize = 12f
-                typeface = Typeface.MONOSPACE
-                setTextColor(c(if (isActive) R.color.text_primary else R.color.text_muted))
-            })
+            if (isPinging) {
+                val spinWrap = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                spinWrap.addView(TextView(this).apply {
+                    text = "пинг…"
+                    textSize = 11.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(c(R.color.text_muted))
+                    setPadding(0, 0, dp(6), 0)
+                })
+                spinWrap.addView(ProgressBar(this).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = android.content.res.ColorStateList.valueOf(c(R.color.text_primary))
+                    layoutParams = LinearLayout.LayoutParams(dp(16), dp(16))
+                })
+                row.addView(spinWrap)
+            } else {
+                val ping = if (p.has("last_ping_ms") && !p.isNull("last_ping_ms")) "${p.optInt("last_ping_ms")} ms" else "—"
+                row.addView(TextView(this).apply {
+                    text = if (isActive) "$ping  ●" else ping
+                    textSize = 12f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(c(if (isActive) R.color.text_primary else R.color.text_muted))
+                })
+            }
 
             row.setOnClickListener {
                 val res = JSONObject(NativeBridge.nativeSelectProfile(pid))
@@ -768,16 +809,63 @@ class MainActivity : AppCompatActivity() {
         setTextColor(c(R.color.text_primary))
     }
 
+    private fun triggerPingWithCooldown() {
+        if (isPinging || pingCooldownLeftSec > 0) return
+        isPinging = true
+        pingBtnRef?.apply {
+            text = "Пинг…"
+            isEnabled = false
+            alpha = 0.55f
+        }
+        populateLocationsList()
+
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { JSONObject(NativeBridge.nativePingAll()) }.getOrNull()
+            }
+            isPinging = false
+            if (res != null && res.optBoolean("ok", false)) {
+                val d = res.optJSONObject("data")
+                appState = d?.optJSONObject("state") ?: appState
+                toast("Доступно локаций: ${d?.optInt("reachable", 0)}")
+            } else {
+                val err = res?.optString("error").orEmpty()
+                toast(if (err.isNotBlank()) "Ошибка пинга: $err" else "Не удалось выполнить пинг")
+            }
+            // Enforce 5-second cooldown before Ping can be clicked again.
+            pingCooldownLeftSec = 5
+            if (currentScreen == Screen.HOME) renderScreen(Screen.HOME)
+            while (pingCooldownLeftSec > 0) {
+                delay(1000)
+                pingCooldownLeftSec -= 1
+                pingBtnRef?.apply {
+                    text = if (pingCooldownLeftSec > 0) "Пинг (${pingCooldownLeftSec}с)" else "Пинг"
+                    isEnabled = !isPinging && pingCooldownLeftSec == 0
+                    alpha = if (isEnabled) 1f else 0.55f
+                }
+            }
+        }
+    }
+
     private fun toggleVpn() {
+        if (AidaVpnService.isConnecting) {
+            val stop = Intent(this, AidaVpnService::class.java).apply { action = AidaVpnService.ACTION_STOP }
+            startService(stop)
+            powerDial?.busy = false
+            toast("Отмена подключения…")
+            return
+        }
         if (AidaVpnService.isRunning) {
             val stop = Intent(this, AidaVpnService::class.java).apply { action = AidaVpnService.ACTION_STOP }
             startService(stop)
-            toast("Отключение…")
+            powerDial?.connected = false
+            powerDial?.busy = false
+            toast("Отключено")
         } else {
             if (activeProfileObject() == null) {
                 showImportDrawer = true
                 renderScreen(Screen.HOME)
-                toast("Добавьте подписку, чтобы подключиться")
+                toast("Сначала добавьте подписку или ключ")
                 return
             }
             val prepared = VpnService.prepare(this)
@@ -790,12 +878,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startVpnService() {
-        val activeId = appState.optString("active_profile_id")
+        powerDial?.busy = true
+        statusBadge?.text = "ПОДКЛЮЧЕНИЕ…"
+        val activeObj = activeProfileObject()
+        val activeId = activeObj?.optString("id").orEmpty()
         val start = Intent(this, AidaVpnService::class.java).apply {
             action = AidaVpnService.ACTION_START
             putExtra(AidaVpnService.EXTRA_PROFILE_ID, activeId)
         }
-        startForegroundService(start)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(start)
+        } else {
+            startService(start)
+        }
     }
 
     private fun importRaw(raw: String) {
@@ -895,17 +990,29 @@ class MainActivity : AppCompatActivity() {
     private fun startTelemetryPolling() {
         lifecycleScope.launch {
             while (true) {
+                AidaVpnService.consumeLastError()?.let { errMsg ->
+                    powerDial?.busy = false
+                    powerDial?.connected = false
+                    toast("Ошибка VPN: $errMsg")
+                }
+
                 val res = runCatching { JSONObject(NativeBridge.nativeGetTelemetry()) }.getOrNull()
                 val data = res?.optJSONObject("data")
                 val t = data?.optJSONObject("telemetry")
-                val running = t?.optBoolean("running", false) ?: AidaVpnService.isRunning
+                val connecting = AidaVpnService.isConnecting
+                val running = AidaVpnService.isRunning && (t?.optBoolean("running", true) ?: true)
 
-                statusBadge?.text = if (running) "В СЕТИ" else "ОЖИДАНИЕ"
+                statusBadge?.text = when {
+                    connecting -> "ПОДКЛЮЧЕНИЕ…"
+                    running -> "В СЕТИ"
+                    else -> "ОЖИДАНИЕ"
+                }
                 statusBadge?.setTextColor(if (running) Color.parseColor("#09090B") else c(R.color.text_muted))
                 statusBadge?.background = ContextCompat.getDrawable(
                     this@MainActivity,
                     if (running) R.drawable.bg_pill_ok else R.drawable.bg_card
                 )
+                powerDial?.busy = connecting
                 powerDial?.connected = running
 
                 if (t != null) {
@@ -924,7 +1031,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     logsTextView?.text = if (sb.isEmpty()) "Ожидание подключения…" else sb.toString()
                 }
-                delay(1000)
+                delay(500)
             }
         }
     }

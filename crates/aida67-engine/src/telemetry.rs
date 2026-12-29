@@ -56,6 +56,12 @@ pub struct TelemetrySnapshot {
     pub bypass_hits: u64,
     /// Count of requests forwarded through VPN in this session.
     pub proxy_hits: u64,
+    /// Active node endpoint selected by `urltest` balancer (when available).
+    #[serde(default)]
+    pub active_node: Option<String>,
+    /// Real end-to-end HTTP 204 round-trip latency in milliseconds (when measured).
+    #[serde(default)]
+    pub http_rtt_ms: Option<u32>,
 }
 
 struct SpeedSample {
@@ -76,9 +82,13 @@ struct TelemetryInner {
     started_at_secs: AtomicU64,
     rx_bytes: AtomicU64,
     tx_bytes: AtomicU64,
+    last_rx_bps: AtomicU64,
+    last_tx_bps: AtomicU64,
     active_connections: AtomicUsize,
     bypass_hits: AtomicU64,
     proxy_hits: AtomicU64,
+    active_node: Mutex<Option<String>>,
+    http_rtt_ms: AtomicU64,
     last_sample: Mutex<SpeedSample>,
     logs: Mutex<VecDeque<LogEntry>>,
 }
@@ -99,9 +109,13 @@ impl Telemetry {
                 started_at_secs: AtomicU64::new(0),
                 rx_bytes: AtomicU64::new(0),
                 tx_bytes: AtomicU64::new(0),
+                last_rx_bps: AtomicU64::new(0),
+                last_tx_bps: AtomicU64::new(0),
                 active_connections: AtomicUsize::new(0),
                 bypass_hits: AtomicU64::new(0),
                 proxy_hits: AtomicU64::new(0),
+                active_node: Mutex::new(None),
+                http_rtt_ms: AtomicU64::new(0),
                 last_sample: Mutex::new(SpeedSample {
                     ts_ms: now_ms(),
                     rx: 0,
@@ -118,9 +132,15 @@ impl Telemetry {
         self.inner.started_at_secs.store(now_secs(), Ordering::Release);
         self.inner.rx_bytes.store(0, Ordering::Release);
         self.inner.tx_bytes.store(0, Ordering::Release);
+        self.inner.last_rx_bps.store(0, Ordering::Release);
+        self.inner.last_tx_bps.store(0, Ordering::Release);
         self.inner.active_connections.store(0, Ordering::Release);
         self.inner.bypass_hits.store(0, Ordering::Release);
         self.inner.proxy_hits.store(0, Ordering::Release);
+        self.inner.http_rtt_ms.store(0, Ordering::Release);
+        if let Ok(mut n) = self.inner.active_node.lock() {
+            *n = None;
+        }
         if let Ok(mut b) = self.inner.backend.lock() {
             *b = backend_label.to_string();
         }
@@ -138,10 +158,26 @@ impl Telemetry {
     pub fn mark_stopped(&self) {
         self.inner.running.store(false, Ordering::Release);
         self.inner.active_connections.store(0, Ordering::Release);
+        self.inner.last_rx_bps.store(0, Ordering::Release);
+        self.inner.last_tx_bps.store(0, Ordering::Release);
+        self.inner.http_rtt_ms.store(0, Ordering::Release);
+        if let Ok(mut n) = self.inner.active_node.lock() {
+            *n = None;
+        }
         if let Ok(mut b) = self.inner.backend.lock() {
             *b = "stopped".to_string();
         }
         self.info("Соединение остановлено");
+    }
+
+    /// Updates active balancer node label and real HTTP 204 RTT reported by `sing-box` Clash API.
+    pub fn set_route_health(&self, node: Option<String>, http_rtt_ms: Option<u32>) {
+        if let Ok(mut n) = self.inner.active_node.lock() {
+            *n = node;
+        }
+        self.inner
+            .http_rtt_ms
+            .store(u64::from(http_rtt_ms.unwrap_or(0)), Ordering::Relaxed);
     }
 
     /// Adds downloaded bytes.
@@ -215,15 +251,21 @@ impl Telemetry {
             (0, 0)
         } else if let Ok(mut sample) = self.inner.last_sample.lock() {
             let dt = now.saturating_sub(sample.ts_ms);
-            if dt >= 250 {
+            if dt >= 400 {
                 let rx_rate = rx.saturating_sub(sample.rx).saturating_mul(1000) / dt;
                 let tx_rate = tx.saturating_sub(sample.tx).saturating_mul(1000) / dt;
                 sample.ts_ms = now;
                 sample.rx = rx;
                 sample.tx = tx;
+                self.inner.last_rx_bps.store(rx_rate, Ordering::Relaxed);
+                self.inner.last_tx_bps.store(tx_rate, Ordering::Relaxed);
                 (rx_rate, tx_rate)
             } else {
-                (0, 0)
+                // Return cached rate between samples so UI never flickers to 0 B/s on fast redraws.
+                (
+                    self.inner.last_rx_bps.load(Ordering::Relaxed),
+                    self.inner.last_tx_bps.load(Ordering::Relaxed),
+                )
             }
         } else {
             (0, 0)
@@ -243,6 +285,15 @@ impl Telemetry {
             .map(|b| b.clone())
             .unwrap_or_else(|_| "unknown".to_string());
 
+        let active_node = self
+            .inner
+            .active_node
+            .lock()
+            .ok()
+            .and_then(|n| n.clone());
+        let rtt_raw = self.inner.http_rtt_ms.load(Ordering::Relaxed);
+        let http_rtt_ms = u32::try_from(rtt_raw).ok().filter(|v| *v > 0);
+
         TelemetrySnapshot {
             running,
             backend,
@@ -254,6 +305,8 @@ impl Telemetry {
             uptime_secs,
             bypass_hits: self.inner.bypass_hits.load(Ordering::Relaxed),
             proxy_hits: self.inner.proxy_hits.load(Ordering::Relaxed),
+            active_node,
+            http_rtt_ms,
         }
     }
 
