@@ -783,6 +783,12 @@ pub async fn spawn_external(
     cmd.kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        // Prevent sing-box.exe / xray.exe from popping up a black console window on Windows.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child: Child = cmd.spawn().map_err(|e| {
         EngineError::External(format!("failed to start {}: {e}", kind.binary_name()))

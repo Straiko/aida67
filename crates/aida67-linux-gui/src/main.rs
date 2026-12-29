@@ -1710,20 +1710,26 @@ fn read_clipboard() -> Option<String> {
 fn set_system_proxy(enable: bool, socks_port: u16, http_port: u16) {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = socks_port;
         let reg_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
         if enable {
             let _ = Command::new("reg")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["add", reg_path, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
                 .status();
             let _ = Command::new("reg")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["add", reg_path, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &format!("127.0.0.1:{http_port}"), "/f"])
                 .status();
             let _ = Command::new("reg")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["add", reg_path, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;192.168.*;*.ru;*.local;<local>", "/f"])
                 .status();
         } else {
             let _ = Command::new("reg")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["add", reg_path, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
                 .status();
         }
@@ -1788,12 +1794,20 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(Arc::new(icon));
     }
 
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
 
-    eframe::run_native(
+    #[cfg(target_os = "windows")]
+    {
+        // Use DirectX 12 (with built-in Microsoft WARP software fallback) on Windows so AIDA67
+        // launches reliably on every Windows 10/11 PC, VM, and RDP session without needing OpenGL 2.1+.
+        options.renderer = eframe::Renderer::Wgpu;
+    }
+
+    let result = eframe::run_native(
         "AIDA67",
         options,
         Box::new(move |cc| {
@@ -1803,5 +1817,13 @@ fn main() -> eframe::Result<()> {
             })?;
             Ok(Box::new(app))
         }),
-    )
+    );
+
+    #[cfg(target_os = "windows")]
+    if let Err(ref err) = result {
+        let log_path = std::env::temp_dir().join("aida67-gui-error.log");
+        let _ = std::fs::write(&log_path, format!("AIDA67 startup error:\n{err}\n"));
+    }
+
+    result
 }
