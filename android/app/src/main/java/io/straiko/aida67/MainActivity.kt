@@ -6,10 +6,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.VpnService
 import android.os.Bundle
 import android.text.Editable
+import android.text.SpannableString
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -38,8 +43,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Single-activity dark AIDA67 SensorPanel UI with four tabs:
- * Старт (HUD + 1-tap Share), Серверы, Обход (Gosuslugi/banks + app picker), and Логи.
+ * Refined AIDA67 SensorPanel dark Android client with hardware-bezel PowerDialView,
+ * 6/7 route balance indicator, rich empty states, and 48dp accessible controls.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -48,14 +53,17 @@ class MainActivity : AppCompatActivity() {
     private var currentTab: Tab = Tab.DASHBOARD
     private var appState: JSONObject = JSONObject()
     private var installedApps: List<InstalledAppItem> = emptyList()
-    private var appsFilter: String = "all" // all | excluded | ru
+    private var appsFilter: String = "all"
     private var appSearchQuery: String = ""
 
     private lateinit var contentHost: LinearLayout
-    private var connectBtn: MaterialButton? = null
-    private var statusLabel: TextView? = null
+    private val navButtons = mutableMapOf<Tab, TextView>()
+    private var powerDial: PowerDialView? = null
+    private var statusBadge: TextView? = null
     private var speedLabel: TextView? = null
+    private var trafficLabel: TextView? = null
     private var uptimeLabel: TextView? = null
+    private var bypassCountLabel: TextView? = null
     private var logsTextView: TextView? = null
     private var appsAdapter: AppsAdapter? = null
 
@@ -91,7 +99,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val data = intent?.data ?: return
         val uri = data.toString()
-        if (uri.startsWith("aida67://")) {
+        if (uri.startsWith("aida67://") || uri.startsWith("happ://")) {
             toast("Импорт подписки из ссылки…")
             importRaw(uri)
         }
@@ -111,40 +119,47 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(c(R.color.bg_card))
-            setPadding(dp(16), dp(14), dp(16), dp(12))
+            setBackgroundColor(Color.parseColor("#0E1118"))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
         }
         val logo = ImageView(this).apply {
             setImageResource(R.mipmap.ic_launcher)
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
-                marginEnd = dp(10)
-            }
+            contentDescription = "Логотип AIDA67"
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
         }
         val wordmark = TextView(this).apply {
             textSize = 20f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            text = android.text.SpannableString("AIDA67").apply {
-                setSpan(android.text.style.ForegroundColorSpan(c(R.color.text_primary)), 0, 4, 0)
-                setSpan(android.text.style.ForegroundColorSpan(c(R.color.accent_six)), 4, 5, 0)
-                setSpan(android.text.style.ForegroundColorSpan(c(R.color.accent_seven)), 5, 6, 0)
+            setTypeface(null, Typeface.BOLD)
+            text = SpannableString("AIDA67").apply {
+                setSpan(ForegroundColorSpan(c(R.color.text_primary)), 0, 4, 0)
+                setSpan(ForegroundColorSpan(c(R.color.accent_six)), 4, 5, 0)
+                setSpan(ForegroundColorSpan(c(R.color.accent_seven)), 5, 6, 0)
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        statusLabel = TextView(this).apply {
+        statusBadge = TextView(this).apply {
             text = "STANDBY"
             textSize = 11f
+            typeface = Typeface.MONOSPACE
             setTextColor(c(R.color.text_muted))
-            typeface = android.graphics.Typeface.MONOSPACE
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_card)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         header.addView(logo)
         header.addView(wordmark)
-        header.addView(statusLabel)
+        header.addView(statusBadge)
         root.addView(header)
 
-        // Scrollable tab content host
+        // Hairline divider
+        root.addView(View(this).apply {
+            setBackgroundColor(c(R.color.border))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        })
+
+        // Main content container
         contentHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(16), dp(16), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -153,36 +168,58 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(contentHost)
 
-        // Bottom nav bar
+        // Hairline divider above nav
+        root.addView(View(this).apply {
+            setBackgroundColor(c(R.color.border))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        })
+
+        // Pill bottom navigation (48dp touch targets)
         val navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(c(R.color.bg_card))
-            setPadding(dp(8), dp(8), dp(8), dp(12))
+            setBackgroundColor(Color.parseColor("#0E1118"))
+            setPadding(dp(10), dp(8), dp(10), dp(14))
         }
-        val tabs = listOf(
+        listOf(
             Tab.DASHBOARD to "Старт",
             Tab.SERVERS to "Серверы",
             Tab.BYPASS to "Обход РФ",
             Tab.LOGS to "Логи"
-        )
-        tabs.forEach { (tab, label) ->
-            val btn = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+        ).forEach { (tab, label) ->
+            val item = TextView(this).apply {
                 text = label
-                textSize = 12f
-                isAllCaps = false
-                setTextColor(c(R.color.text_primary))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                minHeight = dp(44)
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
                 setOnClickListener { renderTab(tab) }
             }
-            navBar.addView(btn)
+            navButtons[tab] = item
+            navBar.addView(item)
         }
         root.addView(navBar)
-
         setContentView(root)
+    }
+
+    private fun updateNavHighlight(active: Tab) {
+        navButtons.forEach { (tab, view) ->
+            if (tab == active) {
+                view.background = ContextCompat.getDrawable(this, R.drawable.bg_nav_pill)
+                view.setTextColor(c(R.color.accent_cyan))
+            } else {
+                view.background = null
+                view.setTextColor(c(R.color.text_muted))
+            }
+        }
     }
 
     private fun renderTab(tab: Tab) {
         currentTab = tab
+        updateNavHighlight(tab)
         contentHost.removeAllViews()
         when (tab) {
             Tab.DASHBOARD -> renderDashboard()
@@ -201,52 +238,44 @@ class MainActivity : AppCompatActivity() {
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        // Hero power dial card
         val heroCard = card().apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(24), dp(20), dp(24))
+            setPadding(dp(20), dp(22), dp(20), dp(20))
         }
 
-        val balance = TextView(this).apply {
-            text = "6 VPN  ━━━━ ● ━━━━  7 ОБХОД РФ"
-            textSize = 12f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(c(R.color.accent_cyan))
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(18))
-        }
-        heroCard.addView(balance)
-
-        connectBtn = MaterialButton(this).apply {
-            text = if (AidaVpnService.isRunning) getString(R.string.disconnect_label) else getString(R.string.connect_label)
-            textSize = 16f
-            setBackgroundColor(c(if (AidaVpnService.isRunning) R.color.accent_six else R.color.accent_cyan))
-            setTextColor(c(if (AidaVpnService.isRunning) R.color.text_primary else R.color.bg_root))
-            cornerRadius = dp(16)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(58)
-            )
+        powerDial = PowerDialView(this).apply {
+            connected = AidaVpnService.isRunning
             setOnClickListener { toggleVpn() }
         }
-        heroCard.addView(connectBtn)
+        heroCard.addView(powerDial)
 
         val activeName = activeProfileName()
-        val serverTxt = TextView(this).apply {
-            text = activeName ?: "Добавьте подписку во вкладке «Серверы»"
-            textSize = 14f
+        heroCard.addView(TextView(this).apply {
+            text = activeName ?: "Сервер не выбран"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(c(R.color.text_primary))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, dp(4))
+        })
+
+        heroCard.addView(TextView(this).apply {
+            text = if (activeName != null) "6 VPN  •  7 Госуслуги и банки напрямую" else "Добавьте подписку во вкладке «Серверы»"
+            textSize = 12.5f
             setTextColor(c(R.color.text_muted))
             gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, dp(14))
-        }
-        heroCard.addView(serverTxt)
+            setPadding(0, 0, 0, dp(16))
+        })
 
         val shareBtn = MaterialButton(this).apply {
             text = getString(R.string.share_label)
             isAllCaps = false
+            minHeight = dp(48)
             setBackgroundColor(c(R.color.bg_elevated))
             setTextColor(c(R.color.accent_cyan))
             strokeWidth = dp(1)
-            strokeColor = android.content.res.ColorStateList.valueOf(c(R.color.accent_cyan))
+            strokeColor = ColorStateList.valueOf(c(R.color.accent_cyan))
             cornerRadius = dp(12)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -259,55 +288,41 @@ class MainActivity : AppCompatActivity() {
 
         col.addView(spacer(12))
 
-        val metricsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val speedCard = card().apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-        }
-        speedCard.addView(labelSmall("СКОРОСТЬ ↓ / ↑"))
-        speedLabel = TextView(this).apply {
-            text = "0 Б/с"
-            textSize = 15f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(c(R.color.accent_cyan))
-        }
-        speedCard.addView(speedLabel)
+        // 2x2 SensorPanel telemetry grid
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        speedLabel = metricValue("0 Б/с", R.color.accent_cyan)
+        uptimeLabel = metricValue("00:00:00", R.color.status_ok)
+        row1.addView(metricCard("Скорость", speedLabel!!, endMargin = 6))
+        row1.addView(metricCard("Аптайм", uptimeLabel!!, startMargin = 6))
+        col.addView(row1)
 
-        val upCard = card().apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-            }
-        }
-        upCard.addView(labelSmall("АПТАЙМ"))
-        uptimeLabel = TextView(this).apply {
-            text = "00:00:00"
-            textSize = 15f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(c(R.color.status_ok))
-        }
-        upCard.addView(uptimeLabel)
+        col.addView(spacer(10))
 
-        metricsRow.addView(speedCard)
-        metricsRow.addView(upCard)
-        col.addView(metricsRow)
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        trafficLabel = metricValue("0 Б", R.color.text_primary)
+        val excludedCount = readExcludedSet().size
+        bypassCountLabel = metricValue("$excludedCount прил.", R.color.accent_seven)
+        row2.addView(metricCard("Трафик сессии", trafficLabel!!, endMargin = 6))
+        val bypassCard = metricCard("Обход РФ", bypassCountLabel!!, startMargin = 6)
+        bypassCard.setOnClickListener { renderTab(Tab.BYPASS) }
+        row2.addView(bypassCard)
+        col.addView(row2)
 
         col.addView(spacer(12))
 
         val ruCard = card()
         val smartRuOn = appState.optJSONObject("bypass_config")?.optBoolean("smart_ru_enabled", true) ?: true
-        val excludedCount = appState.optJSONObject("bypass_config")?.optJSONArray("excluded_apps")?.length() ?: 0
         ruCard.addView(TextView(this).apply {
-            text = if (smartRuOn) "Госуслуги и банки РФ: НАПРЯМУЮ ($excludedCount прил.)" else "Автообход РФ выключен"
+            text = if (smartRuOn) "Госуслуги, Сбер, Т-Банк работают напрямую" else "Автообход РФ выключен"
             textSize = 14f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(c(if (smartRuOn) R.color.accent_seven else R.color.text_muted))
-            setTypeface(null, android.graphics.Typeface.BOLD)
         })
         ruCard.addView(TextView(this).apply {
-            text = "Нажмите, чтобы быстро выбрать приложения, в которых VPN не работает"
-            textSize = 12f
+            text = "Нажмите, чтобы выбрать приложения без VPN"
+            textSize = 12.5f
             setTextColor(c(R.color.text_muted))
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(3), 0, 0)
         })
         ruCard.setOnClickListener { renderTab(Tab.BYPASS) }
         col.addView(ruCard)
@@ -328,42 +343,50 @@ class MainActivity : AppCompatActivity() {
         val addCard = card()
         addCard.addView(TextView(this).apply {
             text = "Добавить подписку или сервер"
-            textSize = 15f
+            textSize = 15.5f
             setTextColor(c(R.color.text_primary))
-            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(10))
         })
+
         val input = EditText(this).apply {
-            hint = "https://... или aida67://... или vless://..."
-            setHintTextColor(c(R.color.text_muted))
+            hint = "https://…, happ://add/… или vless://…"
+            setHintTextColor(Color.parseColor("#74839C"))
             setTextColor(c(R.color.text_primary))
-            textSize = 13f
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_input)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            textSize = 13.5f
             setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
         }
         addCard.addView(input)
 
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val pasteBtn = MaterialButton(this).apply {
-            text = "Из буфера"
+        btnRow.addView(MaterialButton(this).apply {
+            text = "Вставить"
             isAllCaps = false
+            minHeight = dp(46)
             setBackgroundColor(c(R.color.bg_elevated))
             setTextColor(c(R.color.text_primary))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
+            cornerRadius = dp(10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(6) }
             setOnClickListener {
                 val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val text = clip.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()
                 if (!text.isNullOrBlank()) input.setText(text)
             }
-        }
-        val addBtn = MaterialButton(this).apply {
+        })
+        btnRow.addView(MaterialButton(this).apply {
             text = "Добавить"
             isAllCaps = false
+            minHeight = dp(46)
             setBackgroundColor(c(R.color.accent_cyan))
             setTextColor(c(R.color.bg_root))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-            }
+            cornerRadius = dp(10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(6) }
             setOnClickListener {
                 val raw = input.text.toString().trim()
                 if (raw.isNotEmpty()) {
@@ -371,69 +394,82 @@ class MainActivity : AppCompatActivity() {
                     importRaw(raw)
                 }
             }
-        }
-        btnRow.addView(pasteBtn)
-        btnRow.addView(addBtn)
+        })
         addCard.addView(btnRow)
 
-        val pingRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val pingBtn = MaterialButton(this).apply {
-            text = "Пинг всех"
-            isAllCaps = false
-            setBackgroundColor(c(R.color.bg_elevated))
-            setTextColor(c(R.color.text_primary))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener {
-                lifecycleScope.launch {
-                    val res = withContext(Dispatchers.IO) { JSONObject(NativeBridge.nativePingAll()) }
-                    if (res.optBoolean("ok", false)) {
-                        val d = res.optJSONObject("data")
-                        appState = d?.optJSONObject("state") ?: appState
-                        toast("Доступно серверов: ${d?.optInt("reachable", 0)}")
-                        if (currentTab == Tab.SERVERS) renderTab(Tab.SERVERS)
-                    }
-                }
-            }
+        val pingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
         }
-        val fastestBtn = MaterialButton(this).apply {
-            text = "Самый быстрый"
-            isAllCaps = false
-            setBackgroundColor(c(R.color.bg_elevated))
-            setTextColor(c(R.color.accent_seven))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-            }
-            setOnClickListener {
-                val res = JSONObject(NativeBridge.nativePickFastest())
+        pingRow.addView(smallActionBtn("Пинг всех") {
+            lifecycleScope.launch {
+                val res = withContext(Dispatchers.IO) { JSONObject(NativeBridge.nativePingAll()) }
                 if (res.optBoolean("ok", false)) {
-                    appState = res.optJSONObject("data") ?: appState
-                    toast("Выбран сервер с минимальным пингом")
-                    renderTab(Tab.SERVERS)
-                } else {
-                    toast(res.optString("error", "Сначала сделайте пинг"))
+                    val d = res.optJSONObject("data")
+                    appState = d?.optJSONObject("state") ?: appState
+                    toast("Доступно серверов: ${d?.optInt("reachable", 0)}")
+                    if (currentTab == Tab.SERVERS) renderTab(Tab.SERVERS)
                 }
             }
-        }
-        pingRow.addView(pingBtn)
-        pingRow.addView(fastestBtn)
+        })
+        pingRow.addView(smallActionBtn("Авто-быстрый") {
+            val res = JSONObject(NativeBridge.nativePickFastest())
+            if (res.optBoolean("ok", false)) {
+                appState = res.optJSONObject("data") ?: appState
+                toast("Выбран сервер с лучшим пингом")
+                renderTab(Tab.SERVERS)
+            } else {
+                toast(res.optString("error", "Сначала выполните пинг"))
+            }
+        })
         addCard.addView(pingRow)
         col.addView(addCard)
 
         val subs = appState.optJSONArray("subscriptions") ?: JSONArray()
+        val profiles = appState.optJSONArray("profiles") ?: JSONArray()
+
+        if (subs.length() == 0 && profiles.length() == 0) {
+            col.addView(spacer(14))
+            val emptyCard = card().apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(20), dp(26), dp(20), dp(26))
+            }
+            emptyCard.addView(ImageView(this).apply {
+                setImageResource(R.mipmap.ic_launcher)
+                contentDescription = "AIDA67"
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+            })
+            emptyCard.addView(TextView(this).apply {
+                text = "Пока нет подписок"
+                textSize = 17f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(c(R.color.text_primary))
+                setPadding(0, dp(12), 0, dp(6))
+            })
+            emptyCard.addView(TextView(this).apply {
+                text = "Поддерживаются Happ, Marzban, Remnawave, Sing-box JSON, Clash YAML и ссылки VLESS / Trojan / SS / Hy2."
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(c(R.color.text_muted))
+            })
+            col.addView(emptyCard)
+        }
+
         for (i in 0 until subs.length()) {
             val sub = subs.optJSONObject(i) ?: continue
             val subId = sub.optString("id")
-            col.addView(spacer(8))
+            col.addView(spacer(10))
             val sc = card()
             sc.addView(TextView(this).apply {
-                text = "${sub.optString("title")} (${sub.optJSONArray("profile_ids")?.length() ?: 0})"
-                textSize = 14f
+                text = "${sub.optString("title")} (${sub.optJSONArray("profile_ids")?.length() ?: 0} серв.)"
+                textSize = 14.5f
                 setTextColor(c(R.color.text_primary))
-                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTypeface(null, Typeface.BOLD)
             })
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }
             row.addView(smallActionBtn("Обновить") {
                 lifecycleScope.launch {
                     val res = withContext(Dispatchers.IO) { JSONObject(NativeBridge.nativeRefreshSubscription(subId)) }
@@ -457,33 +493,50 @@ class MainActivity : AppCompatActivity() {
         }
 
         val activeId = appState.optString("active_profile_id")
-        val profiles = appState.optJSONArray("profiles") ?: JSONArray()
         for (i in 0 until profiles.length()) {
             val p = profiles.optJSONObject(i) ?: continue
             val pid = p.optString("id")
             val isActive = pid == activeId
             col.addView(spacer(8))
-            val pc = card().apply {
-                if (isActive) setBackgroundColor(c(R.color.bg_elevated))
+            val pc = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ContextCompat.getDrawable(
+                    this@MainActivity,
+                    if (isActive) R.drawable.bg_card_elevated else R.drawable.bg_card
+                )
+                setPadding(dp(14), dp(12), dp(14), dp(12))
             }
             val ping = if (p.has("last_ping_ms") && !p.isNull("last_ping_ms")) "${p.optInt("last_ping_ms")} ms" else "—"
-            pc.addView(TextView(this).apply {
-                text = (if (isActive) "● " else "") + "${p.optString("name")}  •  $ping"
-                textSize = 14f
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            top.addView(TextView(this).apply {
+                text = p.optString("name")
+                textSize = 14.5f
+                setTypeface(null, Typeface.BOLD)
                 setTextColor(c(if (isActive) R.color.accent_cyan else R.color.text_primary))
-                setTypeface(null, android.graphics.Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            top.addView(TextView(this).apply {
+                text = ping
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                setTextColor(c(if (isActive) R.color.status_ok else R.color.text_muted))
+            })
+            pc.addView(top)
             pc.addView(TextView(this).apply {
-                text = "${p.optString("protocol").uppercase()} / ${p.optString("security").uppercase()} — ${p.optString("host")}:${p.optInt("port")}"
-                textSize = 11f
-                typeface = android.graphics.Typeface.MONOSPACE
+                text = "${p.optString("protocol").uppercase()} / ${p.optString("security").uppercase()}  •  ${p.optString("host")}:${p.optInt("port")}"
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
                 setTextColor(c(R.color.text_muted))
+                setPadding(0, dp(3), 0, 0)
             })
             pc.setOnClickListener {
                 val res = JSONObject(NativeBridge.nativeSelectProfile(pid))
                 if (res.optBoolean("ok", false)) {
                     appState = res.optJSONObject("data") ?: appState
-                    toast("Выбран сервер: ${p.optString("name")}")
+                    toast("Выбран: ${p.optString("name")}")
                     renderTab(Tab.SERVERS)
                 }
             }
@@ -501,14 +554,14 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val masterTxt = TextView(this).apply {
+        masterRow.addView(TextView(this).apply {
             text = "Автообход Госуслуг и банков РФ"
             textSize = 15f
-            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             setTextColor(c(R.color.accent_seven))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val masterSwitch = MaterialSwitch(this).apply {
+        })
+        masterRow.addView(MaterialSwitch(this).apply {
             isChecked = bypass.optBoolean("smart_ru_enabled", true)
             setOnCheckedChangeListener { _, isChecked ->
                 val res = JSONObject(NativeBridge.nativeSetSmartRuBypass(isChecked))
@@ -516,9 +569,7 @@ class MainActivity : AppCompatActivity() {
                     appState = res.optJSONObject("data") ?: appState
                 }
             }
-        }
-        masterRow.addView(masterTxt)
-        masterRow.addView(masterSwitch)
+        })
         masterCard.addView(masterRow)
 
         val enabledCats = mutableSetOf<String>()
@@ -528,7 +579,7 @@ class MainActivity : AppCompatActivity() {
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val chipGroup = ChipGroup(this).apply { isSingleSelection = false }
         RuPresets.categories.forEach { cat ->
-            val chip = Chip(this).apply {
+            chipGroup.addView(Chip(this).apply {
                 text = cat.title
                 isCheckable = true
                 isChecked = enabledCats.contains(cat.id)
@@ -540,8 +591,7 @@ class MainActivity : AppCompatActivity() {
                         filterAndShowApps()
                     }
                 }
-            }
-            chipGroup.addView(chip)
+            })
         }
         chipScroll.addView(chipGroup)
         masterCard.addView(chipScroll)
@@ -549,11 +599,12 @@ class MainActivity : AppCompatActivity() {
 
         contentHost.addView(spacer(10))
 
-        // Search + quick filter chips
-        val search = EditText(this).apply {
-            hint = "Поиск приложения (например: Сбер, Госуслуги)…"
-            setHintTextColor(c(R.color.text_muted))
+        contentHost.addView(EditText(this).apply {
+            hint = "Поиск приложения (Сбер, Госуслуги…)…"
+            setHintTextColor(Color.parseColor("#74839C"))
             setTextColor(c(R.color.text_primary))
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_input)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
             textSize = 14f
             setSingleLine(true)
             setText(appSearchQuery)
@@ -565,12 +616,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
-        }
-        contentHost.addView(search)
+        })
 
         val filterGroup = ChipGroup(this).apply { isSingleSelection = true }
         listOf("all" to "Все", "excluded" to "Без VPN", "ru" to "РФ-сервисы").forEach { (id, title) ->
-            val chip = Chip(this).apply {
+            filterGroup.addView(Chip(this).apply {
                 text = title
                 isCheckable = true
                 isChecked = appsFilter == id
@@ -578,8 +628,7 @@ class MainActivity : AppCompatActivity() {
                     appsFilter = id
                     filterAndShowApps()
                 }
-            }
-            filterGroup.addView(chip)
+            })
         }
         contentHost.addView(filterGroup)
 
@@ -591,9 +640,7 @@ class MainActivity : AppCompatActivity() {
                 1f
             )
         }
-        appsAdapter = AppsAdapter(emptyList()) { _, _ ->
-            persistExcludedApps()
-        }
+        appsAdapter = AppsAdapter(emptyList()) { _, _ -> persistExcludedApps() }
         recycler.adapter = appsAdapter
         contentHost.addView(recycler)
         filterAndShowApps()
@@ -606,21 +653,26 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
         topRow.addView(TextView(this).apply {
             text = "Журнал движка Rust"
-            textSize = 15f
+            textSize = 15.5f
             setTextColor(c(R.color.text_primary))
-            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTypeface(null, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         topRow.addView(smallActionBtn("Копировать") {
-            val txt = logsTextView?.text?.toString().orEmpty()
-            copyToClipboard(txt, "Логи скопированы")
+            copyToClipboard(logsTextView?.text?.toString().orEmpty(), "Логи скопированы")
         })
         logCard.addView(topRow)
 
         val scroll = ScrollView(this).apply {
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_input)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -628,14 +680,41 @@ class MainActivity : AppCompatActivity() {
             )
         }
         logsTextView = TextView(this).apply {
-            text = "Загрузка…"
-            textSize = 11f
-            typeface = android.graphics.Typeface.MONOSPACE
+            text = "Ожидание подключения…"
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
             setTextColor(c(R.color.text_muted))
         }
         scroll.addView(logsTextView)
         logCard.addView(scroll)
         contentHost.addView(logCard)
+    }
+
+    private fun metricCard(
+        label: String,
+        valueView: TextView,
+        startMargin: Int = 0,
+        endMargin: Int = 0
+    ): LinearLayout = card().apply {
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(startMargin)
+            marginEnd = dp(endMargin)
+        }
+        addView(TextView(this@MainActivity).apply {
+            text = label
+            textSize = 11.5f
+            setTextColor(c(R.color.text_muted))
+            setPadding(0, 0, 0, dp(4))
+        })
+        addView(valueView)
+    }
+
+    private fun metricValue(text: String, colorRes: Int): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 15.5f
+        typeface = Typeface.MONOSPACE
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(c(colorRes))
     }
 
     private fun toggleVpn() {
@@ -768,15 +847,17 @@ class MainActivity : AppCompatActivity() {
                 val t = data?.optJSONObject("telemetry")
                 val running = t?.optBoolean("running", false) ?: AidaVpnService.isRunning
 
-                statusLabel?.text = if (running) "ONLINE" else "STANDBY"
-                statusLabel?.setTextColor(c(if (running) R.color.status_ok else R.color.text_muted))
-
-                connectBtn?.text = if (running) getString(R.string.disconnect_label) else getString(R.string.connect_label)
-                connectBtn?.setBackgroundColor(c(if (running) R.color.accent_six else R.color.accent_cyan))
-                connectBtn?.setTextColor(c(if (running) R.color.text_primary else R.color.bg_root))
+                statusBadge?.text = if (running) "ONLINE" else "STANDBY"
+                statusBadge?.setTextColor(c(if (running) R.color.status_ok else R.color.text_muted))
+                statusBadge?.background = ContextCompat.getDrawable(
+                    this@MainActivity,
+                    if (running) R.drawable.bg_pill_ok else R.drawable.bg_card
+                )
+                powerDial?.connected = running
 
                 if (t != null) {
-                    speedLabel?.text = "${formatBytes(t.optLong("rx_bps"))}/с ↓  ${formatBytes(t.optLong("tx_bps"))}/с ↑"
+                    speedLabel?.text = "${formatBytes(t.optLong("rx_bps"))}/с"
+                    trafficLabel?.text = formatBytes(t.optLong("rx_bytes") + t.optLong("tx_bytes"))
                     uptimeLabel?.text = formatUptime(t.optLong("uptime_secs"))
                 }
 
@@ -788,7 +869,7 @@ class MainActivity : AppCompatActivity() {
                         sb.append('[').append(row.optString("timestamp")).append("] ")
                             .append(row.optString("message")).append('\n')
                     }
-                    logsTextView?.text = if (sb.isEmpty()) "Логов пока нет" else sb.toString()
+                    logsTextView?.text = if (sb.isEmpty()) "Ожидание подключения…" else sb.toString()
                 }
                 delay(1000)
             }
@@ -808,28 +889,22 @@ class MainActivity : AppCompatActivity() {
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_card)
-        setPadding(dp(14), dp(14), dp(14), dp(14))
-    }
-
-    private fun labelSmall(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 10f
-        setTextColor(c(R.color.text_muted))
+        setPadding(dp(16), dp(14), dp(16), dp(14))
     }
 
     private fun smallActionBtn(label: String, onClick: () -> Unit): MaterialButton =
         MaterialButton(this).apply {
             text = label
-            textSize = 11f
+            textSize = 11.5f
             isAllCaps = false
+            minHeight = dp(40)
+            cornerRadius = dp(10)
             setBackgroundColor(c(R.color.bg_elevated))
             setTextColor(c(R.color.text_primary))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
+                dp(40)
+            ).apply { marginEnd = dp(6) }
             setOnClickListener { onClick() }
         }
 
@@ -861,7 +936,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
