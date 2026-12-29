@@ -34,15 +34,25 @@ pub async fn ping_profiles(profiles: &mut [ServerProfile], limit: Duration) -> u
     let mut set = JoinSet::new();
 
     for (idx, profile) in profiles.iter().enumerate() {
-        let host = profile.host.clone();
-        let port = profile.port;
+        let mut endpoints = vec![(profile.host.clone(), profile.port)];
+        for extra in profile.balancer_nodes.iter().take(4) {
+            endpoints.push((extra.host.clone(), extra.port));
+        }
         let sem = Arc::clone(&semaphore);
         set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return (idx, None);
             };
-            let ping = ping_single_tcp(&host, port, limit).await;
-            (idx, ping)
+            let mut best: Option<u32> = None;
+            for (host, port) in endpoints {
+                if let Some(ms) = ping_single_tcp(&host, port, limit).await {
+                    best = Some(match best {
+                        Some(cur) => cur.min(ms),
+                        None => ms,
+                    });
+                }
+            }
+            (idx, best)
         });
     }
 
@@ -97,6 +107,9 @@ mod tests {
             alpn: Vec::new(),
             allow_insecure: false,
             raw_uri: "vless://uuid@127.0.0.1:1#test".to_string(),
+            subtitle: None,
+            country_code: None,
+            balancer_nodes: Vec::new(),
             last_ping_ms: ping,
             subscription_id: None,
         }

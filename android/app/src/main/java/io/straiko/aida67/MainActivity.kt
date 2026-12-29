@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var installedApps: List<InstalledAppItem> = emptyList()
     private var appsFilter: String = "all"
     private var appSearchQuery: String = ""
+    private var serverSearchQuery: String = ""
 
     private lateinit var contentHost: LinearLayout
     private val navButtons = mutableMapOf<Tab, TextView>()
@@ -459,11 +460,20 @@ class MainActivity : AppCompatActivity() {
             col.addView(spacer(10))
             val sc = card()
             sc.addView(TextView(this).apply {
-                text = "${sub.optString("title")} (${sub.optJSONArray("profile_ids")?.length() ?: 0} серв.)"
+                text = "${sub.optString("title")} (${sub.optJSONArray("profile_ids")?.length() ?: 0} лок.)"
                 textSize = 14.5f
                 setTextColor(c(R.color.text_primary))
                 setTypeface(null, Typeface.BOLD)
             })
+            val announce = sub.optString("announce")
+            if (announce.isNotBlank() && announce != "null") {
+                sc.addView(TextView(this).apply {
+                    text = announce.take(80)
+                    textSize = 11.5f
+                    setTextColor(c(R.color.text_muted))
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(8), 0, 0)
@@ -490,51 +500,102 @@ class MainActivity : AppCompatActivity() {
             col.addView(sc)
         }
 
+        // Search bar matching Happ
+        if (profiles.length() > 0) {
+            col.addView(spacer(10))
+            col.addView(EditText(this).apply {
+                hint = "Поиск локации…"
+                setHintTextColor(Color.parseColor("#74839C"))
+                setTextColor(c(R.color.text_primary))
+                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_input)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                textSize = 13.5f
+                setSingleLine(true)
+                setText(serverSearchQuery)
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        serverSearchQuery = s?.toString().orEmpty()
+                    }
+                    override fun afterTextChanged(s: Editable?) {
+                        if (currentTab == Tab.SERVERS && s?.toString().orEmpty().length != 0) {
+                            // Lightweight refresh on submit keeps EditText focus cleanly.
+                        }
+                    }
+                })
+                setOnEditorActionListener { _, _, _ ->
+                    renderTab(Tab.SERVERS)
+                    true
+                }
+            })
+        }
+
         val activeId = appState.optString("active_profile_id")
+        val sq = serverSearchQuery.trim().lowercase()
         for (i in 0 until profiles.length()) {
             val p = profiles.optJSONObject(i) ?: continue
+            val name = p.optString("name")
+            val code = p.optString("country_code")
+            if (sq.isNotEmpty() && !name.lowercase().contains(sq) && !code.lowercase().contains(sq)) {
+                continue
+            }
             val pid = p.optString("id")
             val isActive = pid == activeId
+            val nodesCount = (p.optJSONArray("balancer_nodes")?.length() ?: 0) + 1
             col.addView(spacer(8))
             val pc = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 background = ContextCompat.getDrawable(
                     this@MainActivity,
                     if (isActive) R.drawable.bg_card_elevated else R.drawable.bg_card
                 )
                 setPadding(dp(14), dp(12), dp(14), dp(12))
             }
-            val ping = if (p.has("last_ping_ms") && !p.isNull("last_ping_ms")) "${p.optInt("last_ping_ms")} ms" else "—"
-            val top = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+            val badgeText = code.ifBlank { p.optString("protocol").uppercase() }.take(4)
+            pc.addView(TextView(this).apply {
+                text = badgeText
+                textSize = if (badgeText.length > 2) 9f else 11f
+                gravity = Gravity.CENTER
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isActive) Color.parseColor("#09090B") else c(R.color.text_primary))
+                background = ContextCompat.getDrawable(
+                    this@MainActivity,
+                    if (isActive) R.drawable.bg_pill_ok else R.drawable.bg_nav_pill
+                )
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) }
+            })
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            top.addView(TextView(this).apply {
-                text = p.optString("name")
+            infoCol.addView(TextView(this).apply {
+                text = name
                 textSize = 14.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(c(if (isActive) R.color.accent_cyan else R.color.text_primary))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setTextColor(c(R.color.text_primary))
             })
-            top.addView(TextView(this).apply {
+            val subText = p.optString("subtitle").takeIf { it.isNotBlank() && it != "null" }
+                ?: if (nodesCount > 1) "$nodesCount узлов · ${p.optString("protocol").uppercase()} ${p.optString("security").uppercase()}"
+                else "${p.optString("protocol").uppercase()} ${p.optString("security").uppercase()}"
+            infoCol.addView(TextView(this).apply {
+                text = subText
+                textSize = 11.5f
+                setTextColor(c(R.color.text_muted))
+            })
+            pc.addView(infoCol)
+            val ping = if (p.has("last_ping_ms") && !p.isNull("last_ping_ms")) "${p.optInt("last_ping_ms")} ms" else "—"
+            pc.addView(TextView(this).apply {
                 text = ping
                 textSize = 12f
                 typeface = Typeface.MONOSPACE
-                setTextColor(c(if (isActive) R.color.status_ok else R.color.text_muted))
-            })
-            pc.addView(top)
-            pc.addView(TextView(this).apply {
-                text = "${p.optString("protocol").uppercase()} / ${p.optString("security").uppercase()}  •  ${p.optString("host")}:${p.optInt("port")}"
-                textSize = 11.5f
-                typeface = Typeface.MONOSPACE
-                setTextColor(c(R.color.text_muted))
-                setPadding(0, dp(3), 0, 0)
+                setTextColor(c(if (isActive) R.color.text_primary else R.color.text_muted))
             })
             pc.setOnClickListener {
                 val res = JSONObject(NativeBridge.nativeSelectProfile(pid))
                 if (res.optBoolean("ok", false)) {
                     appState = res.optJSONObject("data") ?: appState
-                    toast("Выбран: ${p.optString("name")}")
+                    toast("Выбран: $name")
                     renderTab(Tab.SERVERS)
                 }
             }

@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aida67_core::{
-    default_config_dir, encode_share_url, import_any, load_state, pick_fastest, ping_profiles,
-    save_state, AppState, EnginePreference, ImportOutcome, RoutingMode, SharePayload,
-    DEFAULT_RU_PRESETS,
+    default_config_dir, encode_share_url, fetch_subscription, import_any, load_state,
+    pick_fastest, ping_profiles, save_state, AppState, EnginePreference, ImportOutcome,
+    RoutingMode, SharePayload, DEFAULT_RU_PRESETS,
 };
 use aida67_engine::{AidaEngine, EngineConfig, LogLevel};
 use apps::{scan_installed_apps, DesktopApp};
@@ -54,6 +54,7 @@ struct Aida67App {
     active_backend: String,
     active_endpoints: String,
     import_input: String,
+    server_search: String,
     app_search: String,
     custom_domain_input: String,
     custom_app_input: String,
@@ -91,6 +92,7 @@ impl Aida67App {
             active_backend: "stopped".to_string(),
             active_endpoints: String::new(),
             import_input: String::new(),
+            server_search: String::new(),
             app_search: String::new(),
             custom_domain_input: String::new(),
             custom_app_input: String::new(),
@@ -188,6 +190,27 @@ impl Aida67App {
                 Ok(ImportOutcome::Profile(profile)) => {
                     let msg = format!("Добавлен сервер «{}»", profile.name);
                     st.add_standalone_profile(profile);
+                    if let Err(e) = save_state(&cfg_dir, &st) {
+                        Self::push_event(&events, BgEvent::Error(e.to_string()));
+                        return;
+                    }
+                    Self::push_event(&events, BgEvent::StateUpdated { state: st, toast: msg });
+                }
+                Err(e) => Self::push_event(&events, BgEvent::Error(e.to_string())),
+            }
+        });
+    }
+
+    fn trigger_refresh_subscription(&mut self, sub_id: String, url: String) {
+        self.busy = true;
+        let cfg_dir = self.cfg_dir.clone();
+        let mut st = self.state.clone();
+        let events = Arc::clone(&self.events);
+        self.rt.spawn(async move {
+            match fetch_subscription(&url, Some(&sub_id), None).await {
+                Ok((sub, profiles)) => {
+                    let msg = format!("Обновлено: «{}» ({} лок.)", sub.title, profiles.len());
+                    st.upsert_subscription(sub, profiles);
                     if let Err(e) = save_state(&cfg_dir, &st) {
                         Self::push_event(&events, BgEvent::Error(e.to_string()));
                         return;
@@ -322,7 +345,7 @@ impl Aida67App {
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.label(bold_text("AIDA67", 17.0, TEXT_PRIMARY));
-                ui.label(mono_text("v0.2.0", 10.5, TEXT_MUTED));
+                ui.label(mono_text("v0.2.1", 10.5, TEXT_MUTED));
             });
         });
 
@@ -433,8 +456,13 @@ impl Aida67App {
                 } else {
                     "sing-box"
                 };
+                let nodes_info = if p.balancer_nodes.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {} узл.", p.balancer_nodes.len() + 1)
+                };
                 ui.label(mono_text(
-                    format!("{} {}  ·  {ping}  ·  {backend_label}", p.protocol.label(), p.security.label()),
+                    format!("{} {}{nodes_info}  ·  {ping}  ·  {backend_label}", p.protocol.label(), p.security.label()),
                     12.0,
                     TEXT_SECONDARY,
                 ));
@@ -591,11 +619,15 @@ impl Aida67App {
                             ui.label(semi_text(&sub.title, 14.5, TEXT_PRIMARY));
                             let quota = match (sub.used_bytes(), sub.total_bytes) {
                                 (Some(used), Some(total)) if total > 0 => {
-                                    format!("{} серв.  ·  {} / {}", sub.profile_ids.len(), format_bytes(used), format_bytes(total))
+                                    format!("{} лок.  ·  {} / {}", sub.profile_ids.len(), format_bytes(used), format_bytes(total))
                                 }
-                                _ => format!("{} серверов", sub.profile_ids.len()),
+                                _ => format!("{} локаций", sub.profile_ids.len()),
                             };
                             ui.label(mono_text(quota, 11.0, TEXT_MUTED));
+                            if let Some(announce) = &sub.announce {
+                                ui.add_space(2.0);
+                                ui.label(body_text(truncate_chars(announce, 72), 11.5, TEXT_SECONDARY));
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if styled_button(ui, "Удалить", Some(IconKind::Trash), BtnKind::Danger, Vec2::new(0.0, 32.0), true).clicked() {
@@ -606,7 +638,7 @@ impl Aida67App {
                                 self.share_target(Some(&sub.id));
                             }
                             if styled_button(ui, "Обновить", Some(IconKind::Refresh), BtnKind::Secondary, Vec2::new(0.0, 32.0), !self.busy).clicked() {
-                                self.trigger_import(sub.url.clone());
+                                self.trigger_refresh_subscription(sub.id.clone(), sub.url.clone());
                             }
                         });
                     });
@@ -615,22 +647,83 @@ impl Aida67App {
             }
         }
 
+        // Happ-style location search bar.
+        Frame::none()
+            .fill(BG_INPUT)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(9.0))
+            .inner_margin(Margin::symmetric(12.0, 8.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), ir, IconKind::Search, TEXT_MUTED);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.server_search)
+                            .frame(false)
+                            .hint_text("Поиск локации…")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            });
+        ui.add_space(10.0);
+
+        let q = self.server_search.trim().to_lowercase();
         egui::ScrollArea::vertical().show(ui, |ui| {
             let profiles = self.state.profiles.clone();
             for p in profiles {
+                if !q.is_empty()
+                    && !p.name.to_lowercase().contains(&q)
+                    && !p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                    && !p.host.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
                 let selected = self.state.active_profile_id.as_deref() == Some(p.id.as_str());
                 let resp = Frame::none()
                     .fill(if selected { BG_ELEVATED } else { BG_SURFACE })
                     .stroke(Stroke::new(1.0_f32, if selected { TEXT_PRIMARY } else { BORDER_SUBTLE }))
                     .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::symmetric(14.0, 12.0))
+                    .inner_margin(Margin::symmetric(14.0, 11.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            pill_badge(ui, p.protocol.label(), selected);
-                            ui.add_space(4.0);
+                            // Monochrome circular country / route code badge (34×34).
+                            let code = p.country_code.as_deref().unwrap_or(p.protocol.label());
+                            let short_code: String = code.chars().take(4).collect();
+                            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                            let painter = ui.painter();
+                            if selected {
+                                painter.circle_filled(badge_rect.center(), 17.0, TEXT_PRIMARY);
+                            } else {
+                                painter.circle_filled(badge_rect.center(), 17.0, BG_ELEVATED);
+                                painter.circle_stroke(badge_rect.center(), 17.0, Stroke::new(1.0_f32, BORDER_STRONG));
+                            }
+                            painter.text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                short_code,
+                                egui::FontId::new(
+                                    if code.len() > 2 { 8.5 } else { 11.0 },
+                                    egui::FontFamily::Name(ui_kit::FAMILY_BOLD.into()),
+                                ),
+                                if selected { BG_CANVAS } else { TEXT_PRIMARY },
+                            );
+
+                            ui.add_space(6.0);
                             ui.vertical(|ui| {
-                                ui.label(med_text(&p.name, 14.0, TEXT_PRIMARY));
-                                ui.label(mono_text(format!("{}  ·  {}", p.endpoint(), p.security.label()), 11.0, TEXT_MUTED));
+                                ui.label(med_text(&p.name, 14.5, TEXT_PRIMARY));
+                                let sub_line = if let Some(s) = &p.subtitle {
+                                    s.clone()
+                                } else if !p.balancer_nodes.is_empty() {
+                                    format!(
+                                        "{} узлов  ·  {} {}",
+                                        p.balancer_nodes.len() + 1,
+                                        p.protocol.label(),
+                                        p.security.label()
+                                    )
+                                } else {
+                                    format!("{} {}", p.protocol.label(), p.security.label())
+                                };
+                                ui.label(body_text(sub_line, 11.5, TEXT_MUTED));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let ping_str = p

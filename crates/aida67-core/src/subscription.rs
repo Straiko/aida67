@@ -149,6 +149,12 @@ pub async fn fetch_subscription(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_subscription_title);
 
+        let announce = resp
+            .headers()
+            .get("announce")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_subscription_title);
+
         let body = match resp.text().await {
             Ok(t) => t,
             Err(e) => {
@@ -190,6 +196,7 @@ pub async fn fetch_subscription(
             expire_ts: userinfo.expire,
             updated_at: Utc::now().timestamp(),
             profile_ids,
+            announce,
         };
         return Ok((sub, profiles));
     }

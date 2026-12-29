@@ -112,3 +112,17 @@ fn singbox_and_xray_configs_include_reality_and_gosuslugi_bypass() {
     assert!(xr_text.contains("domain:gosuslugi.ru"));
     assert!(xr_text.contains("realitySettings"));
 }
+
+#[test]
+fn singbox_multi_node_location_generates_urltest_group() {
+    let uri1 = "vless://11111111-2222-3333-4444-555555555555@pl1.example.com:443?security=reality&sni=www.cloudflare.com&pbk=PK1&sid=01#PL";
+    let uri2 = "vless://11111111-2222-3333-4444-555555555555@pl2.example.com:443?security=reality&sni=www.cloudflare.com&pbk=PK2&sid=02#PL";
+    let mut primary = parse_profile_uri(uri1, None).unwrap();
+    primary.balancer_nodes.push(parse_profile_uri(uri2, None).unwrap());
+
+    let sb = generate_singbox_config(&primary, RoutingMode::SmartBypass, &BypassConfig::default(), 10808, 10809).unwrap();
+    let text = sb.to_string();
+    assert!(text.contains("\"type\":\"urltest\""));
+    assert!(text.contains("node-0"));
+    assert!(text.contains("node-1"));
+}

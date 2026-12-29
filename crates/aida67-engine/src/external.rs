@@ -59,7 +59,29 @@ pub fn generate_singbox_config(
     socks_port: u16,
     http_port: u16,
 ) -> Result<Value, EngineError> {
-    let outbound = build_singbox_outbound(profile)?;
+    let mut outbounds: Vec<Value> = Vec::new();
+    if profile.balancer_nodes.is_empty() {
+        outbounds.push(build_singbox_outbound(profile, "proxy")?);
+    } else {
+        let mut tags = Vec::with_capacity(profile.balancer_nodes.len() + 1);
+        let primary_tag = "node-0".to_string();
+        outbounds.push(build_singbox_outbound(profile, &primary_tag)?);
+        tags.push(primary_tag);
+        for (idx, node) in profile.balancer_nodes.iter().enumerate() {
+            let tag = format!("node-{}", idx + 1);
+            outbounds.push(build_singbox_outbound(node, &tag)?);
+            tags.push(tag);
+        }
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": "proxy",
+            "outbounds": tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "3m"
+        }));
+    }
+    outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+
     let mut rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }),
@@ -109,10 +131,7 @@ pub fn generate_singbox_config(
                 "listen_port": http_port
             }
         ],
-        "outbounds": [
-            outbound,
-            { "type": "direct", "tag": "direct" }
-        ],
+        "outbounds": outbounds,
         "route": {
             "rules": rules,
             "final": final_outbound,
@@ -121,7 +140,7 @@ pub fn generate_singbox_config(
     }))
 }
 
-fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError> {
+fn build_singbox_outbound(profile: &ServerProfile, tag: &str) -> Result<Value, EngineError> {
     let tls_obj = build_singbox_tls(profile);
     let transport_obj = build_singbox_transport(profile);
 
@@ -129,7 +148,7 @@ fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError>
         Protocol::Vless => {
             let mut obj = json!({
                 "type": "vless",
-                "tag": "proxy",
+                "tag": tag,
                 "server": profile.host,
                 "server_port": profile.port,
                 "uuid": profile.auth,
@@ -143,7 +162,7 @@ fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError>
         }
         Protocol::Vmess => json!({
             "type": "vmess",
-            "tag": "proxy",
+            "tag": tag,
             "server": profile.host,
             "server_port": profile.port,
             "uuid": profile.auth,
@@ -151,14 +170,14 @@ fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError>
         }),
         Protocol::Trojan => json!({
             "type": "trojan",
-            "tag": "proxy",
+            "tag": tag,
             "server": profile.host,
             "server_port": profile.port,
             "password": profile.auth,
         }),
         Protocol::Shadowsocks => json!({
             "type": "shadowsocks",
-            "tag": "proxy",
+            "tag": tag,
             "server": profile.host,
             "server_port": profile.port,
             "method": profile.method.as_deref().unwrap_or("aes-256-gcm"),
@@ -167,7 +186,7 @@ fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError>
         Protocol::Hysteria2 => {
             let mut obj = json!({
                 "type": "hysteria2",
-                "tag": "proxy",
+                "tag": tag,
                 "server": profile.host,
                 "server_port": profile.port,
                 "password": profile.auth,
@@ -182,7 +201,7 @@ fn build_singbox_outbound(profile: &ServerProfile) -> Result<Value, EngineError>
         Protocol::Socks5 => {
             let mut obj = json!({
                 "type": "socks",
-                "tag": "proxy",
+                "tag": tag,
                 "server": profile.host,
                 "server_port": profile.port,
                 "version": "5",

@@ -158,6 +158,15 @@ pub struct ServerProfile {
     pub allow_insecure: bool,
     /// Original shareable URI.
     pub raw_uri: String,
+    /// Optional location description (second line of Happ `remarks`).
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    /// Extracted ISO 2-letter country code (`DE`, `PL`, `NL`, `EU`) or `AUTO`.
+    #[serde(default)]
+    pub country_code: Option<String>,
+    /// Additional failover/balancer nodes grouped under the same Happ location entry.
+    #[serde(default)]
+    pub balancer_nodes: Vec<ServerProfile>,
     /// Last measured latency in milliseconds.
     #[serde(default)]
     pub last_ping_ms: Option<u32>,
@@ -213,6 +222,9 @@ pub struct Subscription {
     /// Ordered IDs of profiles belonging to this subscription.
     #[serde(default)]
     pub profile_ids: Vec<String>,
+    /// Optional provider announcement decoded from the `announce` header.
+    #[serde(default)]
+    pub announce: Option<String>,
 }
 
 impl Subscription {
@@ -353,17 +365,25 @@ impl AppState {
         self.profiles.first()
     }
 
-    /// Inserts or replaces a subscription and its profiles atomically in memory.
+    /// Inserts or replaces a subscription (matching by `id` OR `url` to prevent duplicates).
     pub fn upsert_subscription(&mut self, sub: Subscription, new_profiles: Vec<ServerProfile>) {
-        self.profiles.retain(|p| p.subscription_id.as_deref() != Some(sub.id.as_str()));
+        let old_ids: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter(|s| s.id == sub.id || (!sub.url.is_empty() && s.url == sub.url))
+            .map(|s| s.id.clone())
+            .collect();
+
+        self.profiles.retain(|p| {
+            let pid = p.subscription_id.as_deref();
+            pid != Some(sub.id.as_str()) && !old_ids.iter().any(|old| pid == Some(old.as_str()))
+        });
+        self.subscriptions
+            .retain(|s| s.id != sub.id && (sub.url.is_empty() || s.url != sub.url));
+
         let first_new_id = new_profiles.first().map(|p| p.id.clone());
         self.profiles.extend(new_profiles);
-
-        if let Some(existing) = self.subscriptions.iter_mut().find(|s| s.id == sub.id) {
-            *existing = sub;
-        } else {
-            self.subscriptions.push(sub);
-        }
+        self.subscriptions.push(sub);
 
         if self.active_profile_id.is_none()
             || !self
@@ -402,5 +422,59 @@ impl AppState {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_subscription_deduplicates_by_url() {
+        let mut st = AppState::default();
+        let make_sub = |id: &str| Subscription {
+            id: id.to_string(),
+            title: "Official VPN".to_string(),
+            url: "https://example.com/sub".to_string(),
+            upload_bytes: None,
+            download_bytes: None,
+            total_bytes: None,
+            expire_ts: None,
+            updated_at: 1,
+            profile_ids: vec![format!("p-{id}")],
+            announce: None,
+        };
+        let make_prof = |id: &str, sid: &str| ServerProfile {
+            id: id.to_string(),
+            name: "Германия".to_string(),
+            protocol: Protocol::Vless,
+            host: "de.example.com".to_string(),
+            port: 443,
+            auth: "uuid".to_string(),
+            method: None,
+            security: Security::Reality,
+            sni: None,
+            pbk: None,
+            sid: None,
+            fp: None,
+            flow: None,
+            transport: Transport::Tcp,
+            path: None,
+            host_header: None,
+            alpn: Vec::new(),
+            allow_insecure: false,
+            raw_uri: "vless://uuid@de.example.com:443#DE".to_string(),
+            subtitle: None,
+            country_code: Some("DE".to_string()),
+            balancer_nodes: Vec::new(),
+            last_ping_ms: None,
+            subscription_id: Some(sid.to_string()),
+        };
+
+        st.upsert_subscription(make_sub("sub-1"), vec![make_prof("p-sub-1", "sub-1")]);
+        st.upsert_subscription(make_sub("sub-2"), vec![make_prof("p-sub-2", "sub-2")]);
+        assert_eq!(st.subscriptions.len(), 1);
+        assert_eq!(st.profiles.len(), 1);
+        assert_eq!(st.profiles[0].subscription_id.as_deref(), Some("sub-2"));
     }
 }

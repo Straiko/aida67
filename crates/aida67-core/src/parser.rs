@@ -147,6 +147,55 @@ fn looks_like_clash_yaml(text: &str) -> bool {
     text.lines().any(|l| l.trim_start().starts_with("proxies:"))
 }
 
+/// Extracts clean title, optional subtitle, and ISO country code (or `"AUTO"`) from Happ `remarks`.
+pub fn parse_remarks(raw: &str) -> (String, Option<String>, Option<String>) {
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("").trim();
+    let subtitle = lines.next().map(str::to_string).filter(|s| !s.is_empty());
+
+    // Extract 2-letter ISO code from Unicode Regional Indicator pairs (e.g. 🇩🇪 -> DE, 🇵🇱 -> PL).
+    let mut indicators: Vec<char> = Vec::new();
+    let mut cleaned = String::with_capacity(first.len());
+    for ch in first.chars() {
+        let code = ch as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&code) {
+            let letter = char::from_u32(b'A' as u32 + (code - 0x1F1E6));
+            if let Some(l) = letter {
+                indicators.push(l);
+            }
+            continue;
+        }
+        // Strip variation selectors, ZWJ, and common emoji pictographs absent in Inter.
+        if matches!(code, 0xFE0E | 0xFE0F | 0x200D | 0x1F504 | 0x1F3F3 | 0x1F3F4 | 0x26A1) {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+
+    let title = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string();
+
+    let lower = title.to_ascii_lowercase();
+    let lower_utf = title.to_lowercase();
+    let country_code = if lower_utf.contains("автовыбор") || lower.contains("auto") {
+        Some("AUTO".to_string())
+    } else if lower_utf.contains("умная маршрутизация") {
+        Some("EU".to_string())
+    } else if lower_utf.contains("белые списки") {
+        Some("LTE".to_string())
+    } else if indicators.len() >= 2 {
+        Some(format!("{}{}", indicators[0], indicators[1]))
+    } else {
+        None
+    };
+
+    (title, subtitle, country_code)
+}
+
 fn parse_json_subscription(text: &str, subscription_id: Option<&str>) -> Vec<ServerProfile> {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
@@ -154,11 +203,18 @@ fn parse_json_subscription(text: &str, subscription_id: Option<&str>) -> Vec<Ser
     let mut out = Vec::new();
     match val {
         Value::Object(map) => {
+            let root_remarks = map.get("remarks").and_then(Value::as_str);
             if let Some(Value::Array(outbounds)) = map.get("outbounds") {
-                for ob in outbounds {
-                    if let Some(p) = parse_outbound_json(ob, subscription_id) {
-                        out.push(p);
+                let nodes: Vec<ServerProfile> = outbounds
+                    .iter()
+                    .filter_map(|ob| parse_outbound_json(ob, subscription_id))
+                    .collect();
+                if let Some(remarks) = root_remarks {
+                    if let Some(grouped) = group_location_nodes(nodes, remarks) {
+                        out.push(grouped);
                     }
+                } else {
+                    out.extend(nodes);
                 }
             } else if let Some(p) = parse_outbound_json(&Value::Object(map), subscription_id) {
                 out.push(p);
@@ -167,10 +223,19 @@ fn parse_json_subscription(text: &str, subscription_id: Option<&str>) -> Vec<Ser
         Value::Array(items) => {
             for item in &items {
                 if let Some(Value::Array(outbounds)) = item.get("outbounds") {
-                    for ob in outbounds {
-                        if let Some(p) = parse_outbound_json(ob, subscription_id) {
-                            out.push(p);
+                    let nodes: Vec<ServerProfile> = outbounds
+                        .iter()
+                        .filter_map(|ob| parse_outbound_json(ob, subscription_id))
+                        .collect();
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    if let Some(remarks) = item.get("remarks").and_then(Value::as_str) {
+                        if let Some(grouped) = group_location_nodes(nodes, remarks) {
+                            out.push(grouped);
                         }
+                    } else {
+                        out.extend(nodes);
                     }
                 } else if let Some(p) = parse_outbound_json(item, subscription_id) {
                     out.push(p);
@@ -180,6 +245,21 @@ fn parse_json_subscription(text: &str, subscription_id: Option<&str>) -> Vec<Ser
         _ => {}
     }
     out
+}
+
+fn group_location_nodes(mut nodes: Vec<ServerProfile>, remarks: &str) -> Option<ServerProfile> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let (clean_title, subtitle, country_code) = parse_remarks(remarks);
+    let mut primary = nodes.remove(0);
+    if !clean_title.is_empty() {
+        primary.name = clean_title;
+    }
+    primary.subtitle = subtitle;
+    primary.country_code = country_code;
+    primary.balancer_nodes = nodes;
+    Some(primary)
 }
 
 fn parse_outbound_json(ob: &Value, subscription_id: Option<&str>) -> Option<ServerProfile> {
@@ -352,6 +432,9 @@ fn parse_singbox_outbound(
         alpn,
         allow_insecure,
         raw_uri: String::new(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: subscription_id.map(str::to_string),
     };
@@ -482,6 +565,9 @@ fn parse_xray_outbound(
         alpn: Vec::new(),
         allow_insecure,
         raw_uri: String::new(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: subscription_id.map(str::to_string),
     };
@@ -692,6 +778,9 @@ fn build_profile_from_clash_map(
         alpn: Vec::new(),
         allow_insecure,
         raw_uri: String::new(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: subscription_id.map(str::to_string),
     };
@@ -936,6 +1025,9 @@ fn parse_vless(raw: &str) -> Result<ServerProfile, CoreError> {
         allow_insecure: parse_bool_flag(query_param(&url, "allowInsecure"))
             || parse_bool_flag(query_param(&url, "insecure")),
         raw_uri: raw.to_string(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: None,
     })
@@ -978,6 +1070,9 @@ fn parse_trojan(raw: &str) -> Result<ServerProfile, CoreError> {
         allow_insecure: parse_bool_flag(query_param(&url, "allowInsecure"))
             || parse_bool_flag(query_param(&url, "insecure")),
         raw_uri: raw.to_string(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: None,
     })
@@ -1074,6 +1169,9 @@ fn parse_vmess(raw: &str) -> Result<ServerProfile, CoreError> {
         ),
         allow_insecure: false,
         raw_uri: raw.to_string(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: None,
     })
@@ -1142,6 +1240,9 @@ fn parse_shadowsocks(raw: &str) -> Result<ServerProfile, CoreError> {
         alpn: Vec::new(),
         allow_insecure: false,
         raw_uri: raw.to_string(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: None,
     })
@@ -1176,6 +1277,9 @@ fn parse_hysteria2(raw: &str) -> Result<ServerProfile, CoreError> {
         alpn: parse_alpn(query_param(&url, "alpn")),
         allow_insecure: parse_bool_flag(query_param(&url, "insecure")),
         raw_uri: raw.to_string(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: None,
     })
@@ -1213,6 +1317,9 @@ fn parse_socks5(raw: &str) -> Result<ServerProfile, CoreError> {
         alpn: Vec::new(),
         allow_insecure: false,
         raw_uri: raw.to_string(),
+        subtitle: None,
+        country_code: None,
+        balancer_nodes: Vec::new(),
         last_ping_ms: None,
         subscription_id: None,
     })
@@ -1391,6 +1498,38 @@ proxy-groups:
         assert_eq!(list[0].protocol, Protocol::Vless);
         assert_eq!(list[1].name, "Poland Block");
         assert_eq!(list[1].protocol, Protocol::Trojan);
+    }
+
+    #[test]
+    fn parses_happ_xray_json_array_with_remarks_and_balancers() {
+        let body = r#"[
+            {
+                "remarks": "🇵🇱 Польша\nАльтернативное подключение",
+                "outbounds": [
+                    { "tag": "proxy", "protocol": "vless", "settings": { "vnext": [{ "address": "pl1.example.com", "port": 443, "users": [{ "id": "11111111-2222-3333-4444-555555555555" }] }] }, "streamSettings": { "network": "tcp", "security": "reality", "realitySettings": { "serverName": "a.com", "publicKey": "PK1" } } },
+                    { "tag": "proxy-2", "protocol": "vless", "settings": { "vnext": [{ "address": "pl2.example.com", "port": 443, "users": [{ "id": "11111111-2222-3333-4444-555555555555" }] }] } },
+                    { "tag": "proxy-3", "protocol": "vless", "settings": { "vnext": [{ "address": "pl3.example.com", "port": 443, "users": [{ "id": "11111111-2222-3333-4444-555555555555" }] }] } },
+                    { "tag": "direct", "protocol": "freedom" },
+                    { "tag": "block", "protocol": "blackhole" }
+                ]
+            },
+            {
+                "remarks": "🇸🇴Автовыбор 🔄",
+                "outbounds": [
+                    { "tag": "proxy", "protocol": "vless", "settings": { "vnext": [{ "address": "auto1.example.com", "port": 443, "users": [{ "id": "11111111-2222-3333-4444-555555555555" }] }] } },
+                    { "tag": "proxy-2", "protocol": "vless", "settings": { "vnext": [{ "address": "auto2.example.com", "port": 443, "users": [{ "id": "11111111-2222-3333-4444-555555555555" }] }] } }
+                ]
+            }
+        ]"#;
+        let list = parse_subscription_body(body, Some("sub-happ"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "Польша");
+        assert_eq!(list[0].subtitle.as_deref(), Some("Альтернативное подключение"));
+        assert_eq!(list[0].country_code.as_deref(), Some("PL"));
+        assert_eq!(list[0].balancer_nodes.len(), 2);
+        assert_eq!(list[1].name, "Автовыбор");
+        assert_eq!(list[1].country_code.as_deref(), Some("AUTO"));
+        assert_eq!(list[1].balancer_nodes.len(), 1);
     }
 
     #[test]
