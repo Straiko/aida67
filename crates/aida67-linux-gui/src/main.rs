@@ -1786,6 +1786,9 @@ fn main() -> eframe::Result<()> {
         .skip(1)
         .find(|a| a.starts_with("aida67://") || a.starts_with("happ://") || a.contains("#share="));
 
+    #[cfg(target_os = "windows")]
+    let gl_fallback = std::env::args().any(|a| a == "--gl-fallback");
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AIDA67")
         .with_inner_size([1020.0, 660.0])
@@ -1802,16 +1805,21 @@ fn main() -> eframe::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        // Use DirectX 12 (with built-in Microsoft WARP software fallback) on Windows so AIDA67
-        // launches reliably on every Windows 10/11 PC, VM, and RDP session without needing OpenGL 2.1+.
-        options.renderer = eframe::Renderer::Wgpu;
+        // Prefer hardware DirectX 12 (`wgpu`) on real Windows PCs; automatically fall back to
+        // bundled Mesa3D OpenGL 4.5 (`glow`) on VMs and RDP sessions without 3D GPU adapters.
+        options.renderer = if gl_fallback {
+            eframe::Renderer::Glow
+        } else {
+            eframe::Renderer::Wgpu
+        };
     }
 
+    let uri_for_app = startup_uri.clone();
     let result = eframe::run_native(
         "AIDA67",
         options,
         Box::new(move |cc| {
-            let app = Aida67App::new(cc, startup_uri.clone()).map_err(|e| {
+            let app = Aida67App::new(cc, uri_for_app.clone()).map_err(|e| {
                 Box::new(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
                     as Box<dyn std::error::Error + Send + Sync>
             })?;
@@ -1821,6 +1829,19 @@ fn main() -> eframe::Result<()> {
 
     #[cfg(target_os = "windows")]
     if let Err(ref err) = result {
+        if !gl_fallback {
+            // Re-exec in a fresh process with `--gl-fallback` to avoid winit's single-EventLoop limit.
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = Command::new(exe);
+                cmd.arg("--gl-fallback");
+                if let Some(uri) = startup_uri {
+                    cmd.arg(uri);
+                }
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
         let log_path = std::env::temp_dir().join("aida67-gui-error.log");
         let _ = std::fs::write(&log_path, format!("AIDA67 startup error:\n{err}\n"));
     }

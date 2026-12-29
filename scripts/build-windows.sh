@@ -24,6 +24,18 @@ if [ ! -f "$DIST_DIR/sing-box.exe" ]; then
 fi
 cp "$DIST_DIR/sing-box.exe" "$STAGE/sing-box.exe"
 
+MESA_DIR="$DIST_DIR/mesa-x64"
+if [ ! -f "$MESA_DIR/opengl32.dll" ] || [ ! -f "$MESA_DIR/libgallium_wgl.dll" ]; then
+  echo "==> Downloading Mesa3D 26.3.3 x64 OpenGL fallback DLLs (zero VC++ dependency)..."
+  mkdir -p "$MESA_DIR"
+  TMP_MESA="$(mktemp -d)"
+  curl -fsSL "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-mingw.7z" -o "$TMP_MESA/mesa.7z"
+  7z e -y -o"$MESA_DIR" "$TMP_MESA/mesa.7z" 'x64/opengl32.dll' 'x64/libgallium_wgl.dll' >/dev/null
+  rm -rf "$TMP_MESA"
+fi
+cp "$MESA_DIR/opengl32.dll" "$STAGE/opengl32.dll"
+cp "$MESA_DIR/libgallium_wgl.dll" "$STAGE/libgallium_wgl.dll"
+
 cat > "$STAGE/README.txt" <<'EOF'
 AIDA67 VPN для Windows x64
 
