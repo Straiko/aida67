@@ -61,25 +61,26 @@ pub fn generate_singbox_config(
 ) -> Result<Value, EngineError> {
     let outbound = build_singbox_outbound(profile)?;
     let mut rules: Vec<Value> = vec![
-        json!({ "protocol": "dns", "outbound": "direct" }),
-        json!({ "ip_is_private": true, "outbound": "direct" }),
+        json!({ "action": "sniff" }),
+        json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }),
     ];
 
     if matches!(routing_mode, RoutingMode::Direct) {
-        rules.push(json!({ "outbound": "direct" }));
+        rules.push(json!({ "action": "route", "outbound": "direct" }));
     } else {
         if !bypass.excluded_linux_apps.is_empty() {
             let procs: Vec<&str> = bypass.excluded_linux_apps.iter().map(String::as_str).collect();
-            rules.push(json!({ "process_name": procs, "outbound": "direct" }));
+            rules.push(json!({ "process_name": procs, "action": "route", "outbound": "direct" }));
         }
         if matches!(routing_mode, RoutingMode::SmartBypass) {
             let domains = bypass.active_domains();
             if !domains.is_empty() {
-                rules.push(json!({ "domain_suffix": domains, "outbound": "direct" }));
+                rules.push(json!({ "domain_suffix": domains, "action": "route", "outbound": "direct" }));
             }
             if !bypass.custom_bypass_cidrs.is_empty() {
                 rules.push(json!({
                     "ip_cidr": bypass.custom_bypass_cidrs,
+                    "action": "route",
                     "outbound": "direct"
                 }));
             }
@@ -110,8 +111,7 @@ pub fn generate_singbox_config(
         ],
         "outbounds": [
             outbound,
-            { "type": "direct", "tag": "direct" },
-            { "type": "block", "tag": "block" }
+            { "type": "direct", "tag": "direct" }
         ],
         "route": {
             "rules": rules,

@@ -7,13 +7,10 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.min
-import kotlin.math.sin
 
 /**
- * Custom hardware-bezel power dial mirroring the AIDA67 Linux SensorPanel centerpiece.
+ * Monochrome Comet-inspired orbital power button with inverted white active state.
  */
 class PowerDialView(context: Context) : View(context) {
 
@@ -43,6 +40,7 @@ class PowerDialView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
+    private val orbitRect = RectF()
     private val arcBounds = RectF()
 
     init {
@@ -52,79 +50,66 @@ class PowerDialView(context: Context) : View(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val desired = (204 * resources.displayMetrics.density).toInt()
-        setMeasuredDimension(
-            resolveSize(desired, widthMeasureSpec),
-            resolveSize(desired, heightMeasureSpec)
-        )
+        val w = (300 * resources.displayMetrics.density).toInt()
+        val h = (210 * resources.displayMetrics.density).toInt()
+        setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        val r = min(width, height) / 2f - 6f
-        val density = resources.displayMetrics.density
+        val d = resources.displayMetrics.density
+        val r = min(width * 0.28f, height * 0.36f)
 
-        val accentColor = when {
-            busy -> Color.parseColor("#F59E0B")
-            connected -> Color.parseColor("#10B981")
-            else -> Color.parseColor("#22D3EE")
+        // Subtle Comet orbital ellipses
+        canvas.save()
+        canvas.rotate(-13f, cx, cy)
+        orbitRect.set(cx - r * 1.95f, cy - r * 0.56f, cx + r * 1.95f, cy + r * 0.56f)
+        strokePaint.color = Color.argb(30, 250, 250, 250)
+        strokePaint.strokeWidth = 1.0f * d
+        canvas.drawOval(orbitRect, strokePaint)
+        canvas.restore()
+
+        canvas.save()
+        canvas.rotate(18f, cx, cy)
+        orbitRect.set(cx - r * 1.55f, cy - r * 0.85f, cx + r * 1.55f, cy + r * 0.85f)
+        strokePaint.color = Color.argb(18, 250, 250, 250)
+        strokePaint.strokeWidth = 1.0f * d
+        canvas.drawOval(orbitRect, strokePaint)
+        canvas.restore()
+
+        // Main circular button
+        if (connected) {
+            strokePaint.color = Color.argb(100, 250, 250, 250)
+            strokePaint.strokeWidth = 1.0f * d
+            canvas.drawCircle(cx, cy, r + 9f * d, strokePaint)
+            bgPaint.color = Color.parseColor("#FAFAFA")
+            canvas.drawCircle(cx, cy, r, bgPaint)
+        } else {
+            bgPaint.color = Color.parseColor("#141417")
+            canvas.drawCircle(cx, cy, r, bgPaint)
+            strokePaint.color = if (busy) Color.parseColor("#FAFAFA") else Color.parseColor("#3A3A42")
+            strokePaint.strokeWidth = 1.4f * d
+            canvas.drawCircle(cx, cy, r, strokePaint)
         }
 
-        // Outer metallic ring
-        bgPaint.color = Color.parseColor("#10141E")
-        canvas.drawCircle(cx, cy, r, bgPaint)
-        strokePaint.color = Color.parseColor("#212838")
-        strokePaint.strokeWidth = 1.5f * density
-        canvas.drawCircle(cx, cy, r, strokePaint)
-
-        // 36 diagnostic bezel ticks
-        for (i in 0 until 36) {
-            val angle = (i.toDouble() / 36.0) * 2.0 * PI - PI / 2.0
-            val major = i % 3 == 0
-            val r0 = r * (if (major) 0.84f else 0.88f)
-            val r1 = r * 0.94f
-            val x0 = cx + (r0 * cos(angle)).toFloat()
-            val y0 = cy + (r0 * sin(angle)).toFloat()
-            val x1 = cx + (r1 * cos(angle)).toFloat()
-            val y1 = cy + (r1 * sin(angle)).toFloat()
-            strokePaint.color = when {
-                connected && i % 2 == 0 -> Color.parseColor("#10B981")
-                major -> Color.parseColor("#475569")
-                else -> Color.parseColor("#283142")
-            }
-            strokePaint.strokeWidth = (if (major) 1.8f else 1.1f) * density
-            canvas.drawLine(x0, y0, x1, y1, strokePaint)
-        }
-
-        // Inner ring arc
-        val ringR = r * 0.75f
-        strokePaint.color = if (connected || busy) accentColor else Color.parseColor("#303B52")
-        strokePaint.strokeWidth = (if (connected || busy) 3.2f else 2.0f) * density
-        canvas.drawCircle(cx, cy, ringR, strokePaint)
-
-        // Center recessed dial face
-        bgPaint.color = if (connected) Color.parseColor("#10241E") else Color.parseColor("#131722")
-        canvas.drawCircle(cx, cy, r * 0.68f, bgPaint)
-
-        // Power glyph
-        val gR = r * 0.21f
-        val gCy = cy - r * 0.08f
+        val fg = if (connected) Color.parseColor("#09090B") else Color.parseColor("#FAFAFA")
+        val gR = r * 0.23f
+        val gCy = cy - r * 0.12f
         arcBounds.set(cx - gR, gCy - gR, cx + gR, gCy + gR)
-        strokePaint.color = if (connected || busy) accentColor else Color.parseColor("#F1F5F9")
-        strokePaint.strokeWidth = 3.4f * density
+        strokePaint.color = fg
+        strokePaint.strokeWidth = 2.6f * d
         canvas.drawArc(arcBounds, -50f, 280f, false, strokePaint)
         canvas.drawLine(cx, gCy - gR * 1.25f, cx, gCy - gR * 0.15f, strokePaint)
 
-        // Label
-        textPaint.color = if (connected || busy) accentColor else Color.parseColor("#F1F5F9")
-        textPaint.textSize = 11.5f * density
+        textPaint.color = fg
+        textPaint.textSize = 12f * d
         val label = when {
-            busy -> "СТАРТ…"
-            connected -> "ОТКЛЮЧИТЬ"
-            else -> "ПОДКЛЮЧИТЬ"
+            busy -> "Подключение…"
+            connected -> "Отключить"
+            else -> "Подключить"
         }
-        canvas.drawText(label, cx, cy + r * 0.34f, textPaint)
+        canvas.drawText(label, cx, cy + r * 0.38f, textPaint)
     }
 }

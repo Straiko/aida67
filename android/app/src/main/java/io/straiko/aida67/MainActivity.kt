@@ -115,11 +115,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top SensorPanel header
+        // Top monochrome header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#0E1118"))
+            setBackgroundColor(Color.parseColor("#0D0D0F"))
             setPadding(dp(18), dp(14), dp(18), dp(14))
         }
         val logo = ImageView(this).apply {
@@ -177,7 +177,7 @@ class MainActivity : AppCompatActivity() {
         // Pill bottom navigation (48dp touch targets)
         val navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0E1118"))
+            setBackgroundColor(Color.parseColor("#0D0D0F"))
             setPadding(dp(10), dp(8), dp(10), dp(14))
         }
         listOf(
@@ -272,11 +272,9 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.share_label)
             isAllCaps = false
             minHeight = dp(48)
-            setBackgroundColor(c(R.color.bg_elevated))
-            setTextColor(c(R.color.accent_cyan))
-            strokeWidth = dp(1)
-            strokeColor = ColorStateList.valueOf(c(R.color.accent_cyan))
-            cornerRadius = dp(12)
+            setBackgroundColor(c(R.color.text_primary))
+            setTextColor(c(R.color.bg_root))
+            cornerRadius = dp(10)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(48)
@@ -847,8 +845,8 @@ class MainActivity : AppCompatActivity() {
                 val t = data?.optJSONObject("telemetry")
                 val running = t?.optBoolean("running", false) ?: AidaVpnService.isRunning
 
-                statusBadge?.text = if (running) "ONLINE" else "STANDBY"
-                statusBadge?.setTextColor(c(if (running) R.color.status_ok else R.color.text_muted))
+                statusBadge?.text = if (running) "В СЕТИ" else "ОЖИДАНИЕ"
+                statusBadge?.setTextColor(if (running) Color.parseColor("#09090B") else c(R.color.text_muted))
                 statusBadge?.background = ContextCompat.getDrawable(
                     this@MainActivity,
                     if (running) R.drawable.bg_pill_ok else R.drawable.bg_card

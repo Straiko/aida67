@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0B0D12">
-  <meta name="description" content="AIDA67 — быстрый VPN на Rust для Android и Linux с автообходом Госуслуг и банков РФ, выбором приложений в 1 клик и приватным обменом подписками.">
-  <title>AIDA67 — VPN на Rust с автообходом Госуслуг</title>
+  <meta name="theme-color" content="#09090B">
+  <meta name="description" content="AIDA67 — классический минималистичный VPN на Rust для Android и Linux. Автообход Госуслуг и банков РФ, обмен подписками в один клик.">
+  <title>AIDA67 — VPN на Rust</title>
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@500;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -18,8 +18,8 @@
   <header class="topbar">
     <div class="container topbar-inner">
       <a class="brand" href="#top" aria-label="AIDA67 главная">
-        <img src="assets/icon-192.png" alt="" width="36" height="36" class="brand-icon" fetchpriority="high">
-        <span class="brand-word" translate="no">AIDA<span class="six">6</span><span class="seven">7</span></span>
+        <img src="assets/icon-192.png" alt="" width="32" height="32" class="brand-icon" fetchpriority="high">
+        <span class="brand-word" translate="no">AIDA67</span>
       </a>
       <nav class="nav" aria-label="Основная навигация">
         <a href="#download">Скачать</a>
@@ -33,87 +33,61 @@
     <section id="share-banner" class="share-section container" hidden aria-live="polite">
       <div class="share-card">
         <div class="share-info">
-          <div class="share-status">
-            <span class="pulse-dot" aria-hidden="true"></span>
-            <span>Передаётся локально через #hash</span>
-          </div>
+          <p class="share-status">Локальный обмен через #hash</p>
           <h2 id="share-title" class="share-title">С тобой поделились подпиской VPN</h2>
-          <p id="share-desc" class="share-desc">Нажми кнопку ниже — браузер откроет приложение AIDA67 и сразу добавит эту подписку. Ссылка не отправляется на сервер GitHub.</p>
+          <p id="share-desc" class="share-desc">Нажми кнопку ниже — браузер откроет AIDA67 и добавит подписку. Данные не передаются на сервер GitHub.</p>
           <div class="share-actions">
             <a id="open-app-btn" class="btn btn-primary" href="aida67://share/">Добавить подписку в AIDA67</a>
             <button id="copy-sub-btn" class="btn btn-secondary" type="button">Скопировать ссылку</button>
           </div>
-          <p class="share-hint">Ещё нет приложения? <a href="#download">Скачай APK или Linux ниже</a>, установи и снова нажми «Добавить подписку в AIDA67».</p>
+          <p class="share-hint">Нет приложения? <a href="#download">Скачай APK или Linux ниже</a> и снова нажми «Добавить подписку в AIDA67».</p>
         </div>
         <div class="share-qr-wrap">
-          <canvas id="share-qr" width="196" height="196" aria-label="QR-код для добавления подписки в AIDA67"></canvas>
+          <canvas id="share-qr" width="188" height="188" aria-label="QR-код для добавления подписки в AIDA67"></canvas>
           <span class="qr-caption">Сканируй с телефона</span>
         </div>
       </div>
     </section>
 
     <section id="top" class="hero container">
-      <div class="hero-copy">
-        <h1 class="hero-title">Айда в быстрый интернет без сломанных Госуслуг</h1>
-        <p class="hero-sub">Нативное ядро на Rust для Android и Linux. Умный баланс маршрутов сам отправляет нужный трафик через туннель, а Госуслуги, банки РФ и выбранные приложения оставляет напрямую.</p>
+      <svg class="hero-orbit" viewBox="0 0 960 320" fill="none" aria-hidden="true">
+        <ellipse cx="480" cy="175" rx="440" ry="118" transform="rotate(-8 480 175)" stroke="#FAFAFA" stroke-opacity="0.12" stroke-width="1"/>
+        <ellipse cx="480" cy="175" rx="330" ry="145" transform="rotate(11 480 175)" stroke="#FAFAFA" stroke-opacity="0.07" stroke-width="1"/>
+      </svg>
+
+      <div class="hero-inner">
+        <img src="assets/icon-512.png" alt="Эмблема AIDA67" width="96" height="96" class="hero-emblem" fetchpriority="high">
+        <h1 class="hero-title">Быстрый VPN без лишнего шума</h1>
+        <p class="hero-sub">Классический клиент на Rust для Android и Linux. Зарубежный трафик идёт через быстрый туннель с поддержкой REALITY, а Госуслуги и российские банки остаются напрямую по умолчанию.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#download">Скачать AIDA67</a>
-          <a class="btn btn-secondary" href="https://github.com/Straiko/aida67/releases/latest" rel="noopener noreferrer" target="_blank">Релиз v0.1.1</a>
+          <a class="btn btn-secondary" href="https://github.com/Straiko/aida67/releases/latest" rel="noopener noreferrer" target="_blank">Релиз v0.2.0</a>
         </div>
-      </div>
-
-      <div class="hud-visual" aria-label="Баланс маршрутов AIDA67">
-        <div class="hud-head">
-          <span class="hud-title" translate="no">SENSOR PANEL</span>
-          <span class="hud-live">ONLINE</span>
-        </div>
-        <div class="hud-emblem">
-          <img src="assets/icon-512.png" alt="Иконка AIDA67" width="144" height="144" fetchpriority="high">
-        </div>
-        <div class="balance-gauge" aria-hidden="true">
-          <span class="gauge-left"><strong class="six">6</strong> VPN</span>
-          <span class="gauge-rail"><span class="gauge-node"></span></span>
-          <span class="gauge-right"><strong class="seven">7</strong> Обход РФ</span>
-        </div>
-        <dl class="hud-metrics">
-          <div>
-            <dt>Ядро</dt>
-            <dd>Rust + sing-box</dd>
-          </div>
-          <div>
-            <dt>Госуслуги</dt>
-            <dd class="seven">Напрямую</dd>
-          </div>
-          <div>
-            <dt>Обмен</dt>
-            <dd class="cyan">1 клик</dd>
-          </div>
-        </dl>
       </div>
     </section>
 
     <section id="download" class="section container">
-      <h2 class="section-title">Скачать приложение</h2>
-      <p class="section-sub">Поддерживаются Android и Linux. Сборка под Windows скоро появится в этом же разделе.</p>
+      <h2 class="section-title">Скачать</h2>
+      <p class="section-sub">Доступны сборки для Android и Linux (включая встроенное ядро <code translate="no">sing-box</code> для VLESS/REALITY). Версия для Windows готовится.</p>
 
       <div class="platform-grid">
         <article class="platform-card" data-os="android">
           <div class="platform-top">
             <h3>Android</h3>
-            <span class="badge badge-ready">APK</span>
+            <span class="badge">APK</span>
           </div>
-          <p>Тонкий нативный клиент с Rust FFI, реальными иконками приложений, автообходом РФ и плиткой в шторке уведомлений.</p>
-          <p class="platform-meta">arm64-v8a, Android 8.0+</p>
+          <p>Нативный клиент с Rust-ядром, выбором приложений с реальными иконками, автообходом РФ и плиткой в шторке.</p>
+          <p class="platform-meta">arm64-v8a · Android 8.0+</p>
           <a class="btn btn-primary btn-block" href="https://github.com/Straiko/aida67/releases/latest/download/aida67-android-arm64.apk">Скачать APK</a>
         </article>
 
         <article class="platform-card" data-os="linux">
           <div class="platform-top">
             <h3>Linux</h3>
-            <span class="badge badge-ready">tar.gz</span>
+            <span class="badge">tar.gz</span>
           </div>
-          <p>Быстрый GUI на Rust (<code translate="no">egui</code>) в тёмной теме SensorPanel, CLI-утилита и автоматическая регистрация ссылок <code translate="no">aida67://</code>.</p>
-          <p class="platform-meta">x86_64, Wayland и X11</p>
+          <p>Монохромный GUI на Rust (<code translate="no">egui</code>), CLI, готовое ядро <code translate="no">sing-box</code> и регистрация ссылок <code translate="no">aida67://</code>.</p>
+          <p class="platform-meta">x86_64 · Wayland / X11</p>
           <a class="btn btn-secondary btn-block" href="https://github.com/Straiko/aida67/releases/latest/download/aida67-linux-x86_64.tar.gz">Скачать для Linux</a>
           <div class="cmd-box">
             <code id="linux-cmd" translate="no">tar -xzf aida67-linux-x86_64.tar.gz && ./aida67-linux-x86_64/install.sh</code>
@@ -124,9 +98,9 @@
         <article class="platform-card platform-soon" data-os="windows">
           <div class="platform-top">
             <h3>Windows</h3>
-            <span class="badge badge-soon">Скоро</span>
+            <span class="badge badge-muted">Скоро</span>
           </div>
-          <p>Порт с тем же движком Rust и автообходом российских сервисов уже в плане разработки.</p>
+          <p>Клиент с тем же движком Rust и автообходом российских сервисов появится в ближайших обновлениях.</p>
           <p class="platform-meta">Windows 10 / 11 x64</p>
           <button class="btn btn-disabled btn-block" type="button" disabled>Скоро выйдет</button>
         </article>
@@ -134,30 +108,30 @@
     </section>
 
     <section id="features" class="section container">
-      <h2 class="section-title">Что внутри <span translate="no">AIDA67</span></h2>
+      <h2 class="section-title">Принципы <span translate="no">AIDA67</span></h2>
       <div class="feature-grid">
         <div class="feature-item">
-          <h3 class="seven">Госуслуги и банки напрямую по умолчанию</h3>
-          <p>После установки уже включён умный обход для Госуслуг, ФНС, Сбера, Т-Банка, ВТБ, Альфа-Банка, Ozon, Wildberries, Яндекса, VK и локальной сети.</p>
+          <h3>Госуслуги и банки напрямую</h3>
+          <p>После первого запуска включён обход для Госуслуг, ФНС, Сбера, Т-Банка, ВТБ, Альфа-Банка, Ozon, Wildberries, Яндекса, VK и LAN.</p>
         </div>
         <div class="feature-item">
-          <h3 class="cyan">Простой выбор программ без VPN</h3>
-          <p>На Android — список всех установленных приложений с иконками, категориями и поиском. На Linux — автосканирование ярлыков с переключением в 1 клик.</p>
+          <h3>Выбор приложений в один клик</h3>
+          <p>Удобный список установленных приложений на Android с реальными иконками и автосканирование ярлыков на Linux.</p>
         </div>
         <div class="feature-item">
-          <h3 class="six">Скорость Rust и совместимость с Happ</h3>
-          <p>Понимает подписки и ссылки <code translate="no">vless://</code>, <code translate="no">vmess://</code>, <code translate="no">trojan://</code>, <code translate="no">ss://</code> и <code translate="no">hy2://</code>. Автовыбор между чистым Rust-ядром и sing-box/xray для REALITY.</p>
+          <h3>Совместимость с Happ и REALITY</h3>
+          <p>Понимает подписки Happ, Sing-box JSON, Xray JSON, Clash YAML и ссылки <code translate="no">vless://</code>, <code translate="no">trojan://</code>, <code translate="no">ss://</code>, <code translate="no">hy2://</code>.</p>
         </div>
         <div class="feature-item">
-          <h3>Обмен подпиской по одной кнопке</h3>
-          <p>Жми «Поделиться VPN» в приложении — получаешь ссылку на этот сайт с заложенной подпиской в <code translate="no">#hash</code>. Друг нажимает кнопку и сразу добавляет её в AIDA67.</p>
+          <h3>Приватный обмен подпиской</h3>
+          <p>Кнопка «Поделиться» кодирует ссылку внутри <code translate="no">#hash</code> браузера. Собеседник нажимает кнопку и сразу добавляет её в приложение.</p>
         </div>
       </div>
     </section>
   </main>
 
   <footer class="footer container">
-    <p><span translate="no">AIDA67</span> — личный быстрый VPN на Rust. Открытый код и релизы на <a href="https://github.com/Straiko/aida67" rel="noopener noreferrer" target="_blank">GitHub</a>.</p>
+    <p><span translate="no">AIDA67</span> — классический минималистичный VPN на Rust. Код и релизы на <a href="https://github.com/Straiko/aida67" rel="noopener noreferrer" target="_blank">GitHub</a>.</p>
   </footer>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

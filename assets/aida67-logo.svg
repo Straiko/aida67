@@ -1,29 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 64" fill="none" role="img" aria-label="AIDA67">
-  <defs>
-    <linearGradient id="bgFrame" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A202D"/>
-      <stop offset="100%" stop-color="#0B0D12"/>
-    </linearGradient>
-    <linearGradient id="sixGrad" x1="16" y1="12" x2="34" y2="48" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF5463"/>
-      <stop offset="100%" stop-color="#E63946"/>
-    </linearGradient>
-    <linearGradient id="sevenGrad" x1="34" y1="18" x2="52" y2="52" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FBBF24"/>
-      <stop offset="100%" stop-color="#F59E0B"/>
-    </linearGradient>
-  </defs>
-  <!-- SensorPanel Shield Mark -->
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bgFrame)" stroke="#262E3F" stroke-width="2"/>
-  <path d="M12 16H20M44 16H52M12 48H20M44 48H52" stroke="#22D3EE" stroke-width="1.5" stroke-linecap="round" opacity="0.55"/>
-  <!-- Balance horizon line representing 6-7 route split -->
-  <line x1="11" y1="36" x2="53" y2="28" stroke="#22D3EE" stroke-width="2" stroke-linecap="round"/>
-  <circle cx="32" cy="32" r="2.6" fill="#22D3EE"/>
-  <!-- Dynamic 6 (VPN) & 7 (RU Direct Bypass) -->
-  <text x="14" y="34" font-family="Exo 2, DejaVu Sans, sans-serif" font-weight="800" font-size="26" fill="url(#sixGrad)">6</text>
-  <text x="34" y="47" font-family="Exo 2, DejaVu Sans, sans-serif" font-weight="800" font-size="26" fill="url(#sevenGrad)">7</text>
-  <!-- Wordmark -->
-  <text x="76" y="42" font-family="Exo 2, DejaVu Sans, sans-serif" font-weight="800" font-size="30" letter-spacing="1.5" fill="#F1F5F9">AIDA</text>
-  <text x="158" y="37" font-family="Exo 2, DejaVu Sans, sans-serif" font-weight="800" font-size="30" fill="#E63946">6</text>
-  <text x="180" y="45" font-family="Exo 2, DejaVu Sans, sans-serif" font-weight="800" font-size="30" fill="#F59E0B">7</text>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#09090B" stroke="#27272A" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="22" stroke="#3F3F46" stroke-width="1"/>
+  <path d="M15 41C24 34 40 31 49 34" stroke="#FAFAFA" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="32" y="34" text-anchor="middle" font-family="Inter, Noto Sans, sans-serif" font-weight="600" font-size="22" letter-spacing="-0.5" fill="#FAFAFA">67</text>
+  <text x="78" y="40" font-family="Inter, Noto Sans, sans-serif" font-weight="600" font-size="24" letter-spacing="3.2" fill="#FAFAFA">AIDA67</text>
 </svg>
