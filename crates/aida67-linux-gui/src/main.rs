@@ -1560,6 +1560,18 @@ impl eframe::App for Aida67App {
 
         self.render_toast(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ensure child sing-box and system proxy settings are always cleaned up on GUI exit.
+        if self.connected && self.state.system_proxy_enabled {
+            set_system_proxy(
+                false,
+                self.state.local_socks_port,
+                self.state.local_http_port,
+            );
+        }
+        self.rt.block_on(self.engine.stop());
+    }
 }
 
 async fn measure_tunnel_speed(http_proxy_url: &str) -> Option<String> {

@@ -125,9 +125,24 @@ fn singbox_and_xray_configs_include_reality_and_gosuslugi_bypass() {
     assert!(sb_tun_text.contains("\"type\":\"tun\""));
     assert!(sb_tun_text.contains("aida67-tun"));
     assert!(sb_tun_text.contains("\"mtu\":1500"));
+    assert!(sb_tun_text.contains("\"dns_mode\":\"disabled\""));
     assert!(sb_tun_text.contains("\"stack\":\"mixed\""));
     assert!(sb_tun_text.contains("clash_api"));
     assert!(sb_tun_text.contains("hijack-dns"));
+    assert!(sb_tun_text.contains("\"network\":\"udp\""));
+    assert!(sb_tun_text.contains("\"port\":443"));
+    assert!(sb_tun_text.contains("\"action\":\"reject\""));
+
+    let sb_direct = generate_singbox_config(
+        &profile,
+        RoutingMode::Direct,
+        &bypass,
+        10867,
+        10868,
+        true,
+    )
+    .unwrap();
+    assert!(!sb_direct.to_string().contains("\"action\":\"reject\""));
 
     // Validate generated configs against the installed sing-box binary when present.
     if let Some(bin) = aida67_engine::find_external_binary(aida67_engine::ExternalBackendKind::SingBox) {
@@ -164,6 +179,18 @@ fn singbox_multi_node_location_generates_urltest_group() {
     let sb = generate_singbox_config(&primary, RoutingMode::SmartBypass, &BypassConfig::default(), 10867, 10868, false).unwrap();
     let text = sb.to_string();
     assert!(text.contains("\"type\":\"urltest\""));
+    assert!(text.contains("\"interval\":\"2m\""));
+    assert!(text.contains("\"tolerance\":80"));
+    assert!(text.contains("\"interrupt_exist_connections\":false"));
     assert!(text.contains("node-0"));
     assert!(text.contains("node-1"));
+}
+
+#[test]
+fn strip_ansi_removes_terminal_color_codes() {
+    let raw = "\u{1b}[31mFATAL\u{1b}[0m[0000] TUNSETIFF: device or resource busy";
+    assert_eq!(
+        aida67_engine::strip_ansi(raw),
+        "FATAL[0000] TUNSETIFF: device or resource busy"
+    );
 }

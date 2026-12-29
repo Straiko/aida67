@@ -370,6 +370,9 @@ impl AidaEngine {
                                 Ok(()) => {
                                     let _ = tx.send(Ok(()));
                                 }
+                                Err(EngineError::External(msg)) => {
+                                    let _ = tx.send(Err(msg.clone()));
+                                }
                                 Err(err) => {
                                     let _ = tx.send(Err(err.to_string()));
                                 }

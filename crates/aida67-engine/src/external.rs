@@ -248,17 +248,18 @@ pub fn generate_singbox_config_with_api(
             outbounds.push(build_singbox_outbound(node, &tag)?);
             tags.push(tag);
         }
-        // Fast 30s health interval + interrupt_exist_connections ensures stalled sockets on
-        // DPI-throttled nodes reset immediately instead of hanging up to 3 minutes.
+        // Favor stream stability over aggressive flapping: pre-ranking + immediate startup
+        // gstatic_204 probe already skip dead nodes at second 0, while a 2m interval, 80ms
+        // tolerance, and interrupt_exist_connections=false prevent chopping live video streams.
         outbounds.push(json!({
             "type": "urltest",
             "tag": "proxy",
             "outbounds": tags,
             "url": "https://www.gstatic.com/generate_204",
-            "interval": "30s",
-            "tolerance": 35,
+            "interval": "2m",
+            "tolerance": 80,
             "idle_timeout": "30m",
-            "interrupt_exist_connections": true
+            "interrupt_exist_connections": false
         }));
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
@@ -279,13 +280,17 @@ pub fn generate_singbox_config_with_api(
     ];
     if tun_enabled {
         // Use standard 1500 MTU to prevent oversized UDP/QUIC datagram drops over VLESS-TCP,
-        // and `mixed` stack (native Linux kernel TCP for throughput + gVisor UDP for NAT stability).
+        // `mixed` stack (native kernel TCP throughput + gVisor UDP NAT stability), and
+        // `dns_mode: "disabled"` so unprivileged cap_net_admin sing-box never spawns `resolvectl`
+        // (which triggers 4-5 PolicyKit password dialogs on systemd-resolved desktops); DNS is
+        // already intercepted at packet level via `hijack-dns` in `route.rules`.
         inbounds.push(json!({
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "aida67-tun",
             "address": ["172.20.0.1/30"],
             "mtu": 1500,
+            "dns_mode": "disabled",
             "auto_route": true,
             "strict_route": true,
             "stack": "mixed"
@@ -331,6 +336,14 @@ pub fn generate_singbox_config_with_api(
                 }));
             }
         }
+        // Reject proxied QUIC (UDP:443) after direct-bypass rules so Russian/LAN sites keep
+        // native HTTP/3 while YouTube/video CDNs immediately fall back from stalled UDP-over-TCP
+        // to full-speed HTTP/2 over TCP.
+        rules.push(json!({
+            "network": "udp",
+            "port": 443,
+            "action": "reject"
+        }));
     }
 
     let final_outbound = if matches!(routing_mode, RoutingMode::Direct) {
@@ -698,6 +711,25 @@ pub fn generate_xray_config(
     }))
 }
 
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[31m...\x1b[0m`) from subprocess log lines.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Spawns `sing-box` or `xray` with a generated JSON config and kills it cleanly on cancellation.
 pub async fn spawn_external(
     kind: ExternalBackendKind,
@@ -719,7 +751,10 @@ pub async fn spawn_external(
             cmd.arg("run").arg("-config").arg(&cfg_path);
         }
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Ensure Tokio reaps the child if the owning task/future is dropped unexpectedly.
+    cmd.kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child: Child = cmd.spawn().map_err(|e| {
         EngineError::External(format!("failed to start {}: {e}", kind.binary_name()))
@@ -730,8 +765,9 @@ pub async fn spawn_external(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if !line.trim().is_empty() {
-                    log_tel.info(line);
+                let clean = strip_ansi(&line);
+                if !clean.trim().is_empty() {
+                    log_tel.info(clean);
                 }
             }
         });
@@ -744,14 +780,15 @@ pub async fn spawn_external(
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if !line.trim().is_empty() {
-                    if line.contains("FATAL") || line.contains("ERROR") || line.contains("failed") || line.contains("bind:") {
+                let clean = strip_ansi(&line);
+                if !clean.trim().is_empty() {
+                    if clean.contains("FATAL") || clean.contains("ERROR") || clean.contains("failed") || clean.contains("bind:") {
                         if let Ok(mut b) = err_buf.lock() {
-                            *b = line.clone();
+                            b.clone_from(&clean);
                         }
-                        log_tel.error(line);
+                        log_tel.error(clean);
                     } else {
-                        log_tel.info(line);
+                        log_tel.info(clean);
                     }
                 }
             }
