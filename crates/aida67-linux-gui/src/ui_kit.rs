@@ -386,12 +386,16 @@ fn draw_orbit_comet(
     );
 }
 
-/// Comet-inspired animated orbital monochrome power button that scales cleanly to fit narrow tiles.
+/// Comet-inspired animated orbital monochrome power button with generous outer padding
+/// so rotating orbits never touch the column border or clip on narrow tiles.
 pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool, anim_time: f32) -> Response {
-    let scale = (ui.available_width().min(344.0) / 344.0).clamp(0.68, 1.0);
-    let stage = Vec2::new(344.0 * scale, 194.0 * scale);
+    let base_w = 384.0_f32;
+    let base_h = 206.0_f32;
+    let scale = (ui.available_width().min(base_w) / base_w).clamp(0.65, 1.0);
+    let stage = Vec2::new(base_w * scale, base_h * scale);
     let (stage_rect, _) = ui.allocate_exact_size(stage, Sense::hover());
-    let center = stage_rect.center();
+    // Snap center to whole logical pixels to minimize sub-pixel AA seams on OpenGL drivers.
+    let center = Pos2::new(stage_rect.center().x.round(), stage_rect.center().y.round());
     let p = ui.painter();
     let t = anim_time;
 
@@ -403,15 +407,16 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool, anim_time: f
         0.52_f32
     };
 
-    // Orbit A: gently precessing tilted ellipse scaled strictly within stage_rect so edges never clip.
+    // Orbit A: gently precessing tilted ellipse with generous margin inside stage_rect.
+    // Drawn with open wrapped `Shape::line` to avoid `closed_line` join artifacts on egui_glow.
     let rot_a = -0.21_f32 + 0.13_f32 * (t * 0.48 * speed).sin();
-    let rx_a = 144.0_f32 * scale;
-    let ry_a = 50.0_f32 * scale;
-    let orbit_a: Vec<Pos2> = (0..=64)
-        .map(|i| ellipse_point(center, rx_a, ry_a, rot_a, i as f32 / 64.0 * TAU))
+    let rx_a = 140.0_f32 * scale;
+    let ry_a = 49.0_f32 * scale;
+    let orbit_a: Vec<Pos2> = (0..=72)
+        .map(|i| ellipse_point(center, rx_a, ry_a, rot_a, i as f32 / 72.0 * TAU))
         .collect();
     let base_alpha_a = if connected { 36 } else { 24 };
-    p.add(egui::Shape::closed_line(
+    p.add(egui::Shape::line(
         orbit_a,
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, base_alpha_a)),
     ));
@@ -428,13 +433,13 @@ pub fn comet_power_button(ui: &mut Ui, connected: bool, busy: bool, anim_time: f
 
     // Orbit B: counter-precessing ellipse with counter-rotating Comet streak.
     let rot_b = 0.31_f32 - 0.13_f32 * (t * 0.39 * speed).cos();
-    let rx_b = 116.0_f32 * scale;
-    let ry_b = 68.0_f32 * scale;
-    let orbit_b: Vec<Pos2> = (0..=64)
-        .map(|i| ellipse_point(center, rx_b, ry_b, rot_b, i as f32 / 64.0 * TAU))
+    let rx_b = 114.0_f32 * scale;
+    let ry_b = 67.0_f32 * scale;
+    let orbit_b: Vec<Pos2> = (0..=72)
+        .map(|i| ellipse_point(center, rx_b, ry_b, rot_b, i as f32 / 72.0 * TAU))
         .collect();
     let base_alpha_b = if connected { 26 } else { 16 };
-    p.add(egui::Shape::closed_line(
+    p.add(egui::Shape::line(
         orbit_b,
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, base_alpha_b)),
     ));

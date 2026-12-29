@@ -37,7 +37,7 @@ use ui_kit::{
 const PING_COOLDOWN: Duration = Duration::from_secs(5);
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/aida67-256.png");
-const LEFT_COL_W: f32 = 368.0;
+const LEFT_COL_W: f32 = 396.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
