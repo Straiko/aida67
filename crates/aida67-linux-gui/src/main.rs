@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Single-screen classic monochrome Comet desktop client for AIDA67 VPN (`eframe`/`egui`).
 //!
 //! Primary workflow (connect, pick country with colored circular flags, toggle TUN / Smart RU bypass,
@@ -1705,8 +1706,30 @@ fn read_clipboard() -> Option<String> {
     None
 }
 
-/// Applies or clears system proxy settings across GNOME (HTTP/HTTPS/SOCKS) and KDE Plasma.
+/// Applies or clears system proxy settings across GNOME/KDE (Linux) and WinINet Registry (Windows).
 fn set_system_proxy(enable: bool, socks_port: u16, http_port: u16) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = socks_port;
+        let reg_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        if enable {
+            let _ = Command::new("reg")
+                .args(["add", reg_path, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
+                .status();
+            let _ = Command::new("reg")
+                .args(["add", reg_path, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &format!("127.0.0.1:{http_port}"), "/f"])
+                .status();
+            let _ = Command::new("reg")
+                .args(["add", reg_path, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;192.168.*;*.ru;*.local;<local>", "/f"])
+                .status();
+        } else {
+            let _ = Command::new("reg")
+                .args(["add", reg_path, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
+                .status();
+        }
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
     if enable {
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy", "mode", "manual"]).status();
         let _ = Command::new("gsettings").args(["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"]).status();

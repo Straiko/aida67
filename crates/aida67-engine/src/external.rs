@@ -24,17 +24,35 @@ pub enum ExternalBackendKind {
 impl ExternalBackendKind {
     /// Canonical executable name.
     pub fn binary_name(self) -> &'static str {
-        match self {
-            Self::SingBox => "sing-box",
-            Self::Xray => "xray",
+        #[cfg(windows)]
+        {
+            match self {
+                Self::SingBox => "sing-box.exe",
+                Self::Xray => "xray.exe",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                Self::SingBox => "sing-box",
+                Self::Xray => "xray",
+            }
         }
     }
 }
 
-/// Locates `sing-box` or `xray` in Android `nativeLibraryDir` (`AIDA67_NATIVE_LIB_DIR`),
+/// Locates `sing-box` or `xray` next to the current executable, in Android `nativeLibraryDir`,
 /// `~/.local/share/aida67/bin/`, or system `PATH`.
 pub fn find_external_binary(kind: ExternalBackendKind) -> Option<PathBuf> {
     let bin = kind.binary_name();
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let sibling = exe_dir.join(bin);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
     if let Ok(lib_dir) = std::env::var("AIDA67_NATIVE_LIB_DIR") {
         let dir = PathBuf::from(lib_dir);
         let so_name = match kind {

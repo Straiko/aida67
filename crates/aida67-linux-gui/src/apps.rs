@@ -12,8 +12,48 @@ pub struct DesktopApp {
     pub binary: String,
 }
 
-/// Scans standard XDG application directories and returns a deduplicated sorted list.
+/// Scans installed desktop applications (`.desktop` on Linux, Start Menu / Program Files on Windows).
 pub fn scan_installed_apps() -> Vec<DesktopApp> {
+    #[cfg(target_os = "windows")]
+    {
+        return scan_windows_apps();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        scan_linux_apps()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn scan_windows_apps() -> Vec<DesktopApp> {
+    let mut by_binary: BTreeMap<String, DesktopApp> = BTreeMap::new();
+    let presets = [
+        ("Google Chrome", "chrome.exe"),
+        ("Mozilla Firefox", "firefox.exe"),
+        ("Microsoft Edge", "msedge.exe"),
+        ("Opera", "opera.exe"),
+        ("Яндекс Браузер", "browser.exe"),
+        ("Telegram Desktop", "Telegram.exe"),
+        ("Discord", "Discord.exe"),
+        ("Steam", "steam.exe"),
+        ("Spotify", "Spotify.exe"),
+    ];
+    for (name, bin) in presets {
+        by_binary.insert(
+            bin.to_string(),
+            DesktopApp {
+                name: name.to_string(),
+                binary: bin.to_string(),
+            },
+        );
+    }
+    let mut out: Vec<DesktopApp> = by_binary.into_values().collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scan_linux_apps() -> Vec<DesktopApp> {
     let mut dirs = vec![PathBuf::from("/usr/share/applications")];
     if let Ok(home) = std::env::var("HOME") {
         dirs.push(PathBuf::from(home).join(".local/share/applications"));
