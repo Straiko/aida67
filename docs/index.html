@@ -24,7 +24,7 @@
       <nav class="nav" aria-label="Основная навигация">
         <a href="#download">Скачать</a>
         <a href="#features">Возможности</a>
-        <a href="#changelog">v0.3.4</a>
+        <a href="#changelog">v0.3.5</a>
         <a href="https://github.com/Straiko/aida67" rel="noopener noreferrer" target="_blank">GitHub</a>
       </nav>
     </div>
@@ -62,14 +62,14 @@
         <p class="hero-sub">Классический клиент на Rust для Android и Linux. Зарубежный трафик идёт через быстрый туннель с поддержкой REALITY, а Госуслуги и российские банки остаются напрямую по умолчанию.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#download">Скачать AIDA67</a>
-          <a class="btn btn-secondary" href="https://github.com/Straiko/aida67/releases/latest" rel="noopener noreferrer" target="_blank">Релиз v0.3.4</a>
+          <a class="btn btn-secondary" href="https://github.com/Straiko/aida67/releases/latest" rel="noopener noreferrer" target="_blank">Релиз v0.3.5</a>
         </div>
       </div>
     </section>
 
     <section id="download" class="section container">
       <h2 class="section-title">Скачать</h2>
-      <p class="section-sub">Доступны сборки для Android и Linux (включая встроенное ядро <code translate="no">sing-box</code> для VLESS/REALITY). Версия для Windows готовится.</p>
+      <p class="section-sub">Доступны сборки для Android, Linux и Windows (включая встроенное ядро <code translate="no">sing-box</code> для VLESS/REALITY).</p>
 
       <div class="platform-grid">
         <article class="platform-card" data-os="android">
@@ -131,9 +131,13 @@
     </section>
 
     <section id="changelog" class="section container">
-      <h2 class="section-title">Что нового в <span translate="no">v0.3.4</span></h2>
-      <p class="section-sub">Последние улучшения скорости, стабильности видео и интерфейса из релизов v0.3.1–v0.3.4.</p>
+      <h2 class="section-title">Что нового в <span translate="no">v0.3.5</span></h2>
+      <p class="section-sub">Последние улучшения из релизов v0.3.1–v0.3.5: группировка подписок и релиз для Windows.</p>
       <div class="feature-grid">
+        <div class="feature-item">
+          <h3>Группировка и управление подписками</h3>
+          <p>Локации на Android, Linux и Windows сгруппированы по каждой подписке отдельно: добавлены сворачивание (<code translate="no">▸/▾</code>), обновление и удаление прямо на главном экране, а также сборка <code translate="no">AIDA67.exe</code> для Windows.</p>
+        </div>
         <div class="feature-item">
           <h3>Плавный YouTube и быстрый старт</h3>
           <p>Стартовый параллельный замер <code translate="no">gstatic_204</code> до открытия туннеля, липкий <code translate="no">urltest</code> (5 мин, <code translate="no">tolerance 150</code>), отказ проксируемому QUIC (<code translate="no">UDP:443</code>) и пустой <code translate="no">NOERROR</code> для <code translate="no">HTTPS/SVCB/AAAA</code>.</p>
