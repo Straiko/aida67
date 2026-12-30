@@ -87,6 +87,7 @@ struct Aida67App {
     last_conflict_check: Instant,
     tun_cap_granted: bool,
     show_import_drawer: bool,
+    collapsed_subs: std::collections::HashSet<String>,
     import_input: String,
     server_search: String,
     app_search: String,
@@ -149,6 +150,7 @@ impl Aida67App {
             last_conflict_check: Instant::now(),
             tun_cap_granted,
             show_import_drawer,
+            collapsed_subs: std::collections::HashSet::new(),
             import_input: String::new(),
             server_search: String::new(),
             app_search: String::new(),
@@ -878,10 +880,22 @@ impl Aida67App {
 
     fn render_locations_column(&mut self, ui: &mut egui::Ui, col_w: f32) {
         // Subscription header bar (compact single row).
-        let primary_sub = self.state.subscriptions.first().cloned();
+        let subs_count = self.state.subscriptions.len();
+        let primary_sub = if subs_count == 1 {
+            self.state.subscriptions.first().cloned()
+        } else {
+            None
+        };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                if let Some(sub) = &primary_sub {
+                if subs_count > 1 {
+                    ui.label(semi_text("Подписки и локации", 16.0, TEXT_PRIMARY));
+                    ui.label(mono_text(
+                        format!("{subs_count} подписок · {} локаций", self.state.profiles.len()),
+                        11.0,
+                        TEXT_MUTED,
+                    ));
+                } else if let Some(sub) = &primary_sub {
                     ui.label(semi_text(&sub.title, 16.0, TEXT_PRIMARY));
                     let meta = match (sub.used_bytes(), sub.total_bytes) {
                         (Some(used), Some(total)) if total > 0 => {
@@ -1053,19 +1067,106 @@ impl Aida67App {
         // Scrollable country & location list with crisp colored circular flags.
         let q = self.server_search.trim().to_lowercase();
         let profiles = self.state.profiles.clone();
+        let subs = self.state.subscriptions.clone();
         let anim_t = ui.input(|i| i.time) as f32;
         egui::ScrollArea::vertical()
             .id_salt("locations_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (row_idx, p) in profiles.into_iter().enumerate() {
-                    if !q.is_empty()
-                        && !p.name.to_lowercase().contains(&q)
-                        && !p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                        && !p.subtitle.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                    {
+                let mut known_sub_ids = std::collections::HashSet::new();
+                let mut row_idx = 0usize;
+
+                for sub in &subs {
+                    known_sub_ids.insert(sub.id.clone());
+                    let sub_profiles: Vec<&aida67_core::ServerProfile> = profiles
+                        .iter()
+                        .filter(|p| {
+                            p.subscription_id.as_deref() == Some(sub.id.as_str())
+                                && (q.is_empty()
+                                    || p.name.to_lowercase().contains(&q)
+                                    || p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                                    || p.subtitle.as_deref().unwrap_or("").to_lowercase().contains(&q))
+                        })
+                        .collect();
+
+                    if !q.is_empty() && sub_profiles.is_empty() {
                         continue;
                     }
+
+                    let is_collapsed = self.collapsed_subs.contains(&sub.id) && q.is_empty();
+                    ui.horizontal(|ui| {
+                        let arrow = if is_collapsed { "▸" } else { "▾" };
+                        if styled_button(
+                            ui,
+                            &format!("{arrow} {} ({})", sub.title, sub_profiles.len()),
+                            None,
+                            BtnKind::Subtle,
+                            Vec2::new(0.0, 26.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if self.collapsed_subs.contains(&sub.id) {
+                                self.collapsed_subs.remove(&sub.id);
+                            } else {
+                                self.collapsed_subs.insert(sub.id.clone());
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if styled_button(ui, "Удалить", Some(IconKind::Trash), BtnKind::Danger, Vec2::new(0.0, 24.0), !self.busy).clicked() {
+                                self.state.remove_subscription(&sub.id);
+                                self.collapsed_subs.remove(&sub.id);
+                                self.persist_state();
+                                self.set_toast("Подписка удалена", false);
+                            }
+                            if styled_button(ui, "Обновить", Some(IconKind::Refresh), BtnKind::Secondary, Vec2::new(0.0, 24.0), !self.busy).clicked() {
+                                self.trigger_refresh_subscription(sub.id.clone(), sub.url.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    if !is_collapsed {
+                        for p in sub_profiles {
+                            self.render_profile_row(ui, p, row_idx, anim_t);
+                            row_idx += 1;
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+
+                let standalone: Vec<&aida67_core::ServerProfile> = profiles
+                    .iter()
+                    .filter(|p| {
+                        let is_standalone = p
+                            .subscription_id
+                            .as_deref()
+                            .map(|id| !known_sub_ids.contains(id))
+                            .unwrap_or(true);
+                        is_standalone
+                            && (q.is_empty()
+                                || p.name.to_lowercase().contains(&q)
+                                || p.country_code.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                                || p.subtitle.as_deref().unwrap_or("").to_lowercase().contains(&q))
+                    })
+                    .collect();
+
+                if !standalone.is_empty() {
+                    if !subs.is_empty() {
+                        ui.label(semi_text(format!("Отдельные ключи ({})", standalone.len()), 12.5, TEXT_MUTED));
+                        ui.add_space(4.0);
+                    }
+                    for p in standalone {
+                        self.render_profile_row(ui, p, row_idx, anim_t);
+                        row_idx += 1;
+                    }
+                }
+            });
+    }
+
+    fn render_profile_row(&mut self, ui: &mut egui::Ui, p: &aida67_core::ServerProfile, row_idx: usize, anim_t: f32) {
 
                     let selected = self.state.active_profile_id.as_deref() == Some(p.id.as_str());
                     let row_w = (ui.available_width() - 4.0).max(160.0);
@@ -1172,8 +1273,6 @@ impl Aida67App {
                         }
                     }
                     ui.add_space(6.0);
-                }
-            });
     }
 
     fn render_bypass(&mut self, ui: &mut egui::Ui) {

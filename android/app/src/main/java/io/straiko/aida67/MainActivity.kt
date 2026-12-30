@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private var appSearchQuery: String = ""
     private var serverSearchQuery: String = ""
     private var showImportDrawer: Boolean = false
+    private val collapsedSubIds = mutableSetOf<String>()
     private var isPinging: Boolean = false
     private var pingCooldownLeftSec: Int = 0
 
@@ -376,7 +377,6 @@ class MainActivity : AppCompatActivity() {
         // 2. Subscriptions & Locations header directly on the SAME screen
         val subs = appState.optJSONArray("subscriptions") ?: JSONArray()
         val profiles = appState.optJSONArray("profiles") ?: JSONArray()
-        val firstSub = if (subs.length() > 0) subs.optJSONObject(0) else null
 
         val subHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -388,13 +388,13 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = firstSub?.optString("title") ?: "Локации VPN"
+            text = if (subs.length() > 0) "Подписки и локации" else "Локации VPN"
             textSize = 16f
             setTypeface(null, Typeface.BOLD)
             setTextColor(c(R.color.text_primary))
         })
         titleCol.addView(TextView(this).apply {
-            text = "${profiles.length()} локаций"
+            text = if (subs.length() > 1) "${subs.length()} подписок · ${profiles.length()} локаций" else "${profiles.length()} локаций"
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTextColor(c(R.color.text_muted))
@@ -405,21 +405,6 @@ class MainActivity : AppCompatActivity() {
             showImportDrawer = !showImportDrawer
             renderScreen(Screen.HOME)
         })
-        if (firstSub != null) {
-            val subId = firstSub.optString("id")
-            subHeader.addView(smallActionBtn("↻") {
-                lifecycleScope.launch {
-                    val res = withContext(Dispatchers.IO) { JSONObject(NativeBridge.nativeRefreshSubscription(subId)) }
-                    if (res.optBoolean("ok", false)) {
-                        appState = res.optJSONObject("data") ?: appState
-                        toast("Подписка обновлена")
-                        renderScreen(Screen.HOME)
-                    } else {
-                        toast(res.optString("error"))
-                    }
-                }
-            })
-        }
         if (profiles.length() > 0) {
             val label = when {
                 isPinging -> "Пинг…"
@@ -526,8 +511,9 @@ class MainActivity : AppCompatActivity() {
         val host = locationsContainer ?: return
         host.removeAllViews()
 
+        val subs = appState.optJSONArray("subscriptions") ?: JSONArray()
         val profiles = appState.optJSONArray("profiles") ?: JSONArray()
-        if (profiles.length() == 0) {
+        if (profiles.length() == 0 && subs.length() == 0) {
             val emptyCard = card().apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(18), dp(22), dp(18), dp(22))
@@ -552,14 +538,122 @@ class MainActivity : AppCompatActivity() {
         val activeId = appState.optString("active_profile_id")
         val sq = serverSearchQuery.trim().lowercase()
 
+        val allProfiles = mutableListOf<JSONObject>()
         for (i in 0 until profiles.length()) {
-            val p = profiles.optJSONObject(i) ?: continue
+            profiles.optJSONObject(i)?.let { allProfiles.add(it) }
+        }
+
+        val knownSubIds = mutableSetOf<String>()
+        for (sIdx in 0 until subs.length()) {
+            val sub = subs.optJSONObject(sIdx) ?: continue
+            val subId = sub.optString("id")
+            val subTitle = sub.optString("title").ifBlank { "Подписка" }
+            knownSubIds.add(subId)
+
+            val subProfiles = allProfiles.filter { p ->
+                p.optString("subscription_id") == subId &&
+                    (sq.isEmpty() || p.optString("name").lowercase().contains(sq) || p.optString("country_code").lowercase().contains(sq))
+            }
+            if (sq.isNotEmpty() && subProfiles.isEmpty()) continue
+
+            val isCollapsed = collapsedSubIds.contains(subId) && sq.isEmpty()
+            val groupHeader = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(6), dp(2), dp(6))
+            }
+            val toggleArea = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    if (collapsedSubIds.contains(subId)) collapsedSubIds.remove(subId) else collapsedSubIds.add(subId)
+                    populateLocationsList()
+                }
+            }
+            toggleArea.addView(TextView(this).apply {
+                text = if (isCollapsed) "▸  " else "▾  "
+                textSize = 13f
+                setTextColor(c(R.color.text_muted))
+            })
+            toggleArea.addView(TextView(this).apply {
+                text = subTitle
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(c(R.color.text_primary))
+            })
+            toggleArea.addView(TextView(this).apply {
+                text = "  ${subProfiles.size}"
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(c(R.color.text_muted))
+            })
+            groupHeader.addView(toggleArea)
+
+            groupHeader.addView(smallActionBtn("↻") {
+                lifecycleScope.launch {
+                    val res = withContext(Dispatchers.IO) { JSONObject(NativeBridge.nativeRefreshSubscription(subId)) }
+                    if (res.optBoolean("ok", false)) {
+                        appState = res.optJSONObject("data") ?: appState
+                        toast("Подписка обновлена")
+                        renderScreen(Screen.HOME)
+                    } else {
+                        toast(res.optString("error"))
+                    }
+                }
+            })
+            groupHeader.addView(smallActionBtn("🗑") {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Удалить подписку?")
+                    .setMessage("Подписка «$subTitle» и все её локации будут удалены.")
+                    .setPositiveButton("Удалить") { _, _ ->
+                        val res = JSONObject(NativeBridge.nativeDeleteSubscription(subId))
+                        if (res.optBoolean("ok", false)) {
+                            appState = res.optJSONObject("data") ?: appState
+                            collapsedSubIds.remove(subId)
+                            toast("Подписка удалена")
+                            renderScreen(Screen.HOME)
+                        } else {
+                            toast(res.optString("error"))
+                        }
+                    }
+                    .setNegativeButton("Отмена", null)
+                    .show()
+            })
+            host.addView(groupHeader)
+
+            if (!isCollapsed) {
+                for (p in subProfiles) {
+                    renderProfileCard(host, p, activeId)
+                }
+            }
+        }
+
+        val standalone = allProfiles.filter { p ->
+            val sid = p.optString("subscription_id")
+            (sid.isBlank() || sid == "null" || !knownSubIds.contains(sid)) &&
+                (sq.isEmpty() || p.optString("name").lowercase().contains(sq) || p.optString("country_code").lowercase().contains(sq))
+        }
+        if (standalone.isNotEmpty()) {
+            if (subs.length() > 0) {
+                host.addView(TextView(this).apply {
+                    text = "Отдельные ключи · ${standalone.size}"
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(c(R.color.text_muted))
+                    setPadding(dp(2), dp(8), dp(2), dp(6))
+                })
+            }
+            for (p in standalone) {
+                renderProfileCard(host, p, activeId)
+            }
+        }
+    }
+
+    private fun renderProfileCard(host: LinearLayout, p: JSONObject, activeId: String) {
             val name = p.optString("name")
             val code = p.optString("country_code")
             val subtitle = p.optString("subtitle").takeIf { it.isNotBlank() && it != "null" }
-            if (sq.isNotEmpty() && !name.lowercase().contains(sq) && !code.lowercase().contains(sq)) {
-                continue
-            }
             val pid = p.optString("id")
             val isActive = pid == activeId
             val nodesCount = (p.optJSONArray("balancer_nodes")?.length() ?: 0) + 1
@@ -643,7 +737,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             host.addView(row)
-        }
     }
 
     private fun renderBypass() {
